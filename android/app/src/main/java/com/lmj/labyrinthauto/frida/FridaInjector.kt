@@ -648,9 +648,25 @@ private const val IL2CPP_MAP_STUCK_MS = 45_000L
                 //   （实测 25s），把"决定重试/杀游戏"整整拖后。这里补上限：取重注入上限的 2 倍
                 //   （首次 attach 要建 session + load script，比同 pid 重注入慢一点，别误杀）。
                 val injectTimeout = REINJECT_TIMEOUT_MS * 2
+                // ★2026-11-28（用户报"开局闪退三次"，实测游戏是 exit(0) 自退、非崩溃）：注入前后各打一枪
+                //   "进程还在吗"，用来区分 **attach 前就没了**（游戏自己退/被系统回收）和
+                //   **attach 过程中/之后才没**（注入把它搞挂）。以前只有失败后的诊断，看不出先后。
+                val injT0 = SystemClock.elapsedRealtime()
+                val aliveBefore = gamePid() == pid
+                AppState.addLog(
+                    "注入：attach 前 pid=$pid 存活=$aliveBefore（游戏起了 ${(injT0 - startedAt) / 1000}s）",
+                )
                 val err = withTimeoutOrNull(injectTimeout) {
                     FridaCore.attachAndLoad(FRIDA_SERVER, pid, agent.absolutePath, eternalize = true)
                 } ?: "超时（${injectTimeout / 1000}s 没回来）"
+                val injMs = SystemClock.elapsedRealtime() - injT0
+                run {
+                    val aliveAfter = gamePid() == pid
+                    AppState.addLog(
+                        if (err.isEmpty()) "注入：attach 成功（${injMs}ms），pid=$pid 存活=$aliveAfter"
+                        else "注入：attach 返回失败（${injMs}ms），pid=$pid 存活=$aliveAfter：${err.take(80)}",
+                    )
+                }
                 if (!autoRecover) continue               // 关闸期间别再按注入结果杀/拉游戏
                 if (err.isEmpty()) {
                     lastPid = pid

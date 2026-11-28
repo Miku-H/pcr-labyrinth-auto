@@ -54,6 +54,9 @@ object AbiRepair {
 
     const val TARGET_ABI = "x86_64"
 
+    /** 设备/配置里合法出现的 ABI 值（用来把 root 命令的错误输出挡在外面）。 */
+    private val KNOWN_ABIS = setOf("x86_64", "arm64-v8a", "armeabi-v7a", "x86")
+
     private const val READ_TIMEOUT_MS = 8_000L
     private const val LIST_TIMEOUT_MS = 20_000L
 
@@ -137,7 +140,19 @@ object AbiRepair {
                     else "⚠ 读不到游戏架构（$where）：可能没装 $pkg",
                 )
             }
-            abi == TARGET_ABI -> AppState.addLog("✓ 游戏架构 $abi（$where）")
+            abi == TARGET_ABI -> {
+                AppState.addLog("✓ 游戏架构 $abi（$where）")
+                // ★2026-11-24：顺带**只读**看一眼 MuMu 的 abi-select 配置行 —— 它决定"以后安装/更新"选哪个 ABI。
+                //   配置行不是 x86_64 时，商店自动更新一次游戏就会又变 arm64（以前只能靠每次重装纠）。
+                //   这里只报告不动手：改配置只发生在"确实需要重装"的那一次，见 [pinConfig]。
+                val cfg = runCatching { configLine(pkg) }.getOrNull()
+                if (cfg != null && cfg.second != TARGET_ABI) {
+                    AppState.addLog(
+                        "· 架构配置行是 ${cfg.second}（${cfg.first.substringAfterLast('/')}）：商店自动更新后" +
+                            "可能又变 arm64，届时本工具会重装并在同一次把配置顺手钉成 $TARGET_ABI",
+                    )
+                }
+            }
             else -> AppState.addLog(
                 "⚠ 游戏架构是 $abi（$where）：走 ARM 翻译层，注入摸不到 il2cpp ⇒ " +
                     "点「一键黎明界 / 抓凭证」时会自动本地重装修复为 $TARGET_ABI",
@@ -174,6 +189,149 @@ object AbiRepair {
         }
         return n ?: -1
     }
+
+    // ────────────────────────── abi-select 配置行（2026-11-24 抄自 PC 脚本 v1.2.0） ──────────────────────────
+
+    /**
+     * MuMu「按包名指定 ABI」的配置：Android 12 是 `abi-select-android12.config`，15 是 `abi-select-v2.config`。
+     *
+     * 设备上**两份都存在**（2026-11-24 本机实测）：
+     *  * `/system/etc/mumu-configs/…`：出厂基线，**只读**，官服写的是 `x86`（32 位）——
+     *    正是"白名单命中 x86、但现行包没有 lib/x86 ⇒ 索引 -1 ⇒ 回退「库数量最多」⇒ arm64"的来源；
+     *  * `/data/system/etc/mumu-configs/…`：**file-update 从云端下发的覆盖版**，可写、时间戳更新
+     *    （实测 /data 版 11-12、/system 版 06-15；同目录就有 file-update.config）。
+     * ⇒ 之前"改表不可行（/system 只读、remount 会卡住）"这个结论**只对 /system 成立**；
+     *   /data 那份是能改的，改完 MuMu 后续安装/更新就一直按 x86_64 选（不用再靠每次重装纠）。
+     *
+     * ⚠ 生效时机：只在"安装/更新"时被 system_server（NativeHelper）读，⇒ 改完要**重启模拟器**
+     *   才影响以后的安装决策；对当前已装的包没有任何作用（那是 [ensure] 里 `pm install` 的事）。
+     * ⚠ 行号会变（云端换版会插行），所以每次都现查行号，不缓存。
+     */
+    private const val CFG_GLOB =
+        "/data/system/etc/mumu-configs/abi-select*.config /system/etc/mumu-configs/abi-select*.config"
+
+    /**
+     * 模板里的 `%D%` 换成 `$`（Kotlin 字符串里 `$VAR` 会被当模板，写脚本时全用它更不容易踩坑）。
+     * 其余占位都用 Kotlin 侧直接插值，跑在设备上的脚本本身保持"无引号歧义"。
+     */
+    private fun sh(s: String): String = s.replace("%D%", "\$")
+
+    /** 可用的配置文件名（/data 版在前；两个都没有 = 不是 MuMu / 版本不匹配）。 */
+    private suspend fun configFiles(): List<String> {
+        val r = RootShell.exec(
+            sh("for f in $CFG_GLOB; do [ -f \"%D%f\" ] && echo \"%D%f\"; done"),
+            8_000L,
+            direct = true,
+        )
+        return r.out.lineSequence().map { it.trim() }
+            .filter { it.startsWith("/data/") || it.startsWith("/system/") }
+            .filter { it.endsWith(".config") }
+            .distinct()
+            .toList()
+    }
+
+    /**
+     * 只读：某配置文件里本包的 ABI 值（null = 该文件没有这个包）。
+     *
+     * 配置里的包名是转义形式（`com\.bilibili\.priconne`），而 **awk 的 `-v` 会吃掉一层反斜杠**
+     * （2026-11-24 实测：`-v p='com\.bilibili\.priconne'` 到手变成 `com.bilibili.priconne` ⇒ 永不相等）。
+     * ⇒ 一律"取第一列 → 去掉反斜杠 → 与裸包名比较"，绕开转义问题。
+     */
+    private suspend fun configAbi(file: String, pkg: String): String? {
+        val r = RootShell.exec(
+            sh("awk -v q='$pkg' '{f=%D%1; gsub(/\\\\/,\"\",f); if(f==q){print %D%2; exit}}' '$file'"),
+            8_000L,
+            direct = true,
+        )
+        // 只认合法 ABI 值：没有 root / awk 不存在时这里会拿到错误文本，不能当"配置值"用
+        return r.text.lineSequence().map { it.trim() }.firstOrNull { it in KNOWN_ABIS }
+    }
+
+    /** 本包里第一个含有本包条目的配置文件 + 当前 ABI（只读，日志/自检用）。 */
+    private suspend fun configLine(pkg: String): Pair<String, String>? {
+        for (f in configFiles()) {
+            val abi = configAbi(f, pkg) ?: continue
+            return f to abi
+        }
+        return null
+    }
+
+    /** /system 当前是不是可写挂载（只读基线上不做任何尝试；remount 实测会长时间阻塞）。 */
+    private suspend fun systemRw(): Boolean =
+        RootShell.exec("grep ' /system ' /proc/mounts | grep -q ' rw,' && echo LMJ_RW", 8_000L)
+            .text.contains("LMJ_RW")
+
+    /**
+     * 把配置文件里本包那行钉成 [TARGET_ABI]（**best-effort，失败不影响本次重装结果**）。
+     *
+     * 护栏全部照抄 PC 脚本那套设备端事务（它是逐字节证明"只改了一个 token"）：
+     * 备份 + sha256 复核 → awk 只改该行 → **反变换 cmp**（把新值换回旧值应与原文件逐字节相同）
+     * → 复制模板保留 owner/mode，写内容，复核 meta/ctx → `mv` 原子替换 → `sync`
+     * → 终态复核（行值 / 哈希 / meta），任一步不过就 `cp -p` 备份回滚。
+     *
+     * @return 一句人话结论（直接进日志）
+     */
+    suspend fun pinConfig(pkg: String): String {
+        val files = configFiles()
+        if (files.isEmpty()) return "没有 abi-select 配置（非 MuMu / 版本不同），跳过"
+        var sawLine = false
+        for (f in files) {
+            val abi = configAbi(f, pkg) ?: continue
+            sawLine = true
+            if (abi == TARGET_ABI) return "${f.substringAfterLast('/')} 已是 $TARGET_ABI"
+            if (f.startsWith("/system/") && !systemRw()) continue   // 只读基线，跳过
+            val bk = "/data/local/tmp/lm_abi_cfg_${System.currentTimeMillis()}.bak"
+            val out = RootShell.exec(cfgTxn(f, pkg, abi, bk), 120_000L, direct = true).text
+            val last = out.lineSequence().lastOrNull { it.isNotBlank() }?.take(72).orEmpty()
+            when {
+                out.contains("RESULT=SUCCESS") ->
+                    return "${f.substringAfterLast('/')} 已钉成 $TARGET_ABI（重启模拟器后对后续安装生效）"
+                out.contains("RESULT=ALREADY") || out.contains("RESULT=NO_CHANGE") ->
+                    return "${f.substringAfterLast('/')} 已是 $TARGET_ABI"
+                out.contains("RESULT=NO_LINE") -> continue
+                out.contains("RESULT=ROLLED_BACK") -> return "改配置失败，已回滚（$last）"
+                else -> return "改配置失败（$last），仍按「重装」兜底"
+            }
+        }
+        return if (sawLine) "本包条目只在只读的 /system 配置里，跳过"
+        else "配置里没有本包条目（渠道服常见），商店更新后仍可能回退 → 每次接管靠重装纠"
+    }
+
+    /** 设备端单行事务（见 [pinConfig] 的护栏说明）。`%D%` = `$`。 */
+    private fun cfgTxn(file: String, pkg: String, from: String, bk: String): String = sh(
+        "mkdir -p /data/local/tmp; " +
+            "CFG='$file'; PK2='$pkg'; TO='$TARGET_ABI'; FROM='$from'; " +
+            "BK='$bk'; CAND='$bk.cand'; REV='$bk.rev'; TMP=\"$file.lmabi.tmp\"; " +
+            // ★行号查找不能用 `awk -v p='com\\.bilibili\\.priconne'`：awk 的 -v 会吃掉一层反斜杠
+            //   （实测 2026-11-24：p 变成 com.bilibili.priconne ⇒ 与配置里的转义形式永不相等 ⇒ NO_LINE）。
+            //   改成"取第一列、去掉反斜杠、再和裸包名比"，就绕开了所有转义问题。
+            "LN=%D%(awk -v q=\"%D%PK2\" '{f=%D%1; gsub(/\\\\/,\"\",f); if(f==q){print NR; exit}}' \"%D%CFG\"); " +
+            "[ -n \"%D%LN\" ] || { echo RESULT=NO_LINE; exit 0; }; " +
+            // ★必须先看这一行当前是什么（不然"已经是目标值"时正向不替换、反向却会把目标值改回去 ⇒
+            //   UNEXPECTED_DIFF，2026-11-24 冒烟测试踩到）。顺序与 PC 脚本一致：已目标 → 缺原值 → 才改。
+            "L=%D%(awk -v n=\"%D%LN\" 'NR==n' \"%D%CFG\"); " +
+            "case \"%D%L\" in *\"%D%TO\"*) echo RESULT=ALREADY; exit 0;; esac; " +
+            "case \"%D%L\" in *\"%D%FROM\"*) ;; *) echo RESULT=FROM_TOKEN_MISSING; exit 20;; esac; " +
+            "H0=%D%(sha256sum \"%D%CFG\" | cut -d' ' -f1) || { echo RESULT=HASH_READ_FAILED; exit 20; }; " +
+            "M0=%D%(stat -c '%u:%g:%a' \"%D%CFG\") || { echo RESULT=META_READ_FAILED; exit 20; }; " +
+            "C0=%D%(ls -Z \"%D%CFG\" 2>/dev/null | awk '{print %D%1}'); " +
+            "cp -p \"%D%CFG\" \"%D%BK\" || { echo RESULT=BACKUP_FAILED; exit 20; }; " +
+            "[ \"%D%(sha256sum \"%D%BK\" | cut -d' ' -f1)\" = \"%D%H0\" ] || { echo RESULT=BACKUP_VERIFY_FAILED; exit 20; }; " +
+            "awk -v n=\"%D%LN\" -v r=\"%D%TO\" 'NR==n{sub(/$from/,r)} {print}' \"%D%CFG\" > \"%D%CAND\" || { echo RESULT=TRANSFORM_FAILED; exit 20; }; " +
+            "awk -v n=\"%D%LN\" -v r=\"%D%FROM\" 'NR==n{sub(/$TARGET_ABI/,r)} {print}' \"%D%CAND\" > \"%D%REV\" || { echo RESULT=REVERSE_FAILED; exit 20; }; " +
+            "cmp -s \"%D%REV\" \"%D%CFG\" || { echo RESULT=UNEXPECTED_DIFF; rm -f \"%D%CAND\" \"%D%REV\"; exit 20; }; " +
+            "cmp -s \"%D%CFG\" \"%D%CAND\" && { echo RESULT=NO_CHANGE; rm -f \"%D%CAND\" \"%D%REV\"; exit 0; }; " +
+            "cp -p \"%D%CFG\" \"%D%TMP\" && cat \"%D%CAND\" > \"%D%TMP\" || { echo RESULT=TEMP_WRITE_FAILED; rm -f \"%D%CAND\" \"%D%REV\" \"%D%TMP\"; exit 20; }; " +
+            "[ \"%D%(stat -c '%u:%g:%a' \"%D%TMP\")\" = \"%D%M0\" ] || { echo RESULT=TEMP_META_MISMATCH; rm -f \"%D%CAND\" \"%D%REV\" \"%D%TMP\"; exit 20; }; " +
+            "[ -z \"%D%C0\" ] || chcon \"%D%C0\" \"%D%TMP\" 2>/dev/null; " +
+            "mv -f \"%D%TMP\" \"%D%CFG\" || { echo RESULT=REPLACE_FAILED; exit 20; }; sync; " +
+            "NH=%D%(sha256sum \"%D%CFG\" | cut -d' ' -f1); NM=%D%(stat -c '%u:%g:%a' \"%D%CFG\"); " +
+            "NEW=%D%(awk -v n=\"%D%LN\" 'NR==n{print %D%2}' \"%D%CFG\"); " +
+            "if [ \"%D%NEW\" = \"%D%TO\" ] && [ \"%D%NH\" = \"%D%(sha256sum \"%D%CAND\" | cut -d' ' -f1)\" ] && [ \"%D%NM\" = \"%D%M0\" ]; then " +
+            "echo RESULT=SUCCESS; rm -f \"%D%CAND\" \"%D%REV\"; exit 0; " +
+            "else cp -p \"%D%BK\" \"%D%CFG.roll\" && mv -f \"%D%CFG.roll\" \"%D%CFG\" && sync; " +
+            "echo RESULT=ROLLED_BACK; rm -f \"%D%CAND\" \"%D%REV\"; exit 22; fi",
+    )
 
     /**
      * 幂等保证 [pkg] 跑在 x86_64 上；不是就在本地重装一次。
@@ -228,6 +386,7 @@ object AbiRepair {
             if (after == TARGET_ABI) {
                 AppState.addLog("安装输出里没抓到 Success，但复核 ABI 已是 $TARGET_ABI → 按成功处理")
                 waitGone(pkg)
+                pinQuietly(pkg)
                 return Result(true, true, before, after, false, "已切到 $TARGET_ABI（输出缺失，已复核）")
             }
             return Result(
@@ -248,8 +407,20 @@ object AbiRepair {
         //   可能拿到"将死的旧 pid"，于是多走一轮「等映射 → 读到 No such process → 杀游戏重开」。
         waitGone(pkg)
 
+        // ★2026-11-24（用户「可以抄」PC 脚本 v1.2.0）：**只在确实修了一次的时候**顺手把 MuMu 的
+        //   abi-select 配置行钉成 x86_64 —— 否则商店下次自动更新会按配置再选一次（实测会回 arm64）。
+        //   健康机器上根本走不到这里 ⇒ 零副作用；配置里没有本包（渠道服）时只记一行结论。
+        pinQuietly(pkg)
+
         AppState.addLog("架构修复完成：$before → $after（本地重装，存档保留）")
         return Result(true, true, before, after, false, "已切到 $TARGET_ABI")
+    }
+
+    /** [pinConfig] 的无异常包装（改配置是加分项，失败绝不影响"重装成功"这个结论）。 */
+    private suspend fun pinQuietly(pkg: String) {
+        val msg = runCatching { pinConfig(pkg) }
+            .getOrElse { "跳过（${it.javaClass.simpleName}: ${it.message}）" }
+        AppState.addLog("架构配置：$msg")
     }
 
     /** 等目标包真的没有进程了（最多 [GONE_TIMEOUT_MS]；等不到也往下走）。 */

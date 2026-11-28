@@ -484,6 +484,22 @@ object AgentApi {
     /** 直调链路状态（诊断）：`{hooked, where, frames, jobs, queuedCount, err}` */
     suspend fun pressState(): JSONObject? = obj("pressState", emptyList(), T_FAST)
 
+    /**
+     * ★★2026-11-28：**预热直调派发钩子**（`_dispInstall` 幂等，几十 ms）。
+     * 实测第一次 `pressNode` 会因为"钩子还没装"直接失败 ⇒ 调用方退化到全树查找 + 坐标点
+     * （日志里 `[press] 常驻派发钩子已装` 出现在那次调用**之后**）。导航开始前先调一次即可。
+     */
+    suspend fun pressEnsure(): JSONObject? = obj("pressEnsure", emptyList(), T_FAST)
+
+    /**
+     * ★★2026-11-28：**「出发」按钮直调**（259 页 `challengeButton.Button`）。
+     * 那个按钮的 GameObject 叫 `labyrinth_thumb_start`，但上面**没有** UIButton 组件（按钮挂在
+     * `ViewLabyrinthTop.challengeButton(+0xE8) → Button(+0x10)` 这个结构体字段里），
+     * 所以按名字 `pressNode` 必然失败 ⇒ 单独走这条字段直调。
+     */
+    suspend fun pressStartBtn(probe: Boolean = false, timeoutMs: Long = 4_000L): JSONObject? =
+        pressTwoPhase("pressStartBtn", listOf(JSONObject().put("probe", probe)), timeoutMs)
+
     /** ★地图格子**按 BlockId** 直调（`UIButton.onClick` 优先，`onPanelButtonClick` 兜底）。 */
     suspend fun pressPanel(blockId: Int, probe: Boolean = false, timeoutMs: Long = 4_000L): JSONObject? =
         pressTwoPhase("pressPanelStart", listOf(blockId, JSONObject().put("probe", probe)), timeoutMs)
@@ -757,6 +773,14 @@ object AgentApi {
      */
     suspend fun labShopItems(timeoutMs: Long = T_FAST): JSONObject? =
         obj("labShopItems", timeoutMs = timeoutMs)
+
+    /**
+     * ★2026-11-24：按 `LAB_PATHS` 的 key 走**结构路径**读一个文本节点的 `get_text`（只读不点）。
+     * 购买确认框弹出来后读 `ShopBuyInfo|ItemName` 等，做"清单要买 vs 框里展示"一致性校验。
+     * 返回 `{ok,key,name,text,path,root,err}`；`ok=false` 时不该继续点确认。
+     */
+    suspend fun labLabelAt(key: String, timeoutMs: Long = T_FAST): JSONObject? =
+        obj("labLabelAt", listOf(key), timeoutMs)
 
     /**
      * ★★259「出发」按钮**字段直取**（2026-11-12）：`ViewLabyrinthTop.challengeButton(+0xE8)` → 屏幕坐标。

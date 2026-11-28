@@ -103,6 +103,19 @@ object Navigator {
         ctx: Context? = null,
     ): Boolean {
         AppState.addLog("── 目标：点到黎明界 top（259）──")
+        // ★★2026-11-28（实测）：第一次 `pressNode` 会因为"派发钩子还没装"直接失败 ⇒ 退化成
+        //   全树查找(774ms)+坐标点。导航前先预热一次钩子，让后面的直调真正生效。
+        run {
+            val pe = runCatching { AgentApi.pressEnsure() }.getOrNull()
+            if (pe?.optBoolean("ok") == true) {
+                AppState.addLog("直调预热：派发钩子就绪（${pe.optString("where")}）")
+            } else {
+                AppState.addLog("[!] 直调预热没成（${pe?.optString("err").orEmpty().ifEmpty { "无响应" }}）→ 直调可能失败")
+            }
+        }
+        // ★2026-11-27：给"启动到进图"加一条可对账的耗时（用户报"启动黑屏很久"时用来定位到底卡在哪段）
+        val tNav0 = android.os.SystemClock.elapsedRealtime()
+        fun navElapsed(): Long = android.os.SystemClock.elapsedRealtime() - tNav0
         if (!input.isAvailable()) {
             AppState.addLog("停手：点击后端不可用（没有 root）")
             return false
@@ -118,6 +131,12 @@ object Navigator {
         var launched = 0
         var pidCheckedAt = 0L
         while (true) {
+            // ★★2026-11-27（用户报 Android 12 机型"一步都不动"）：先问 agent 的 Unity `isFocused`
+            //   （零 shell、微秒级）。有些机型/分辨率上 `dumpsys` 三条源都读到空（实测 HONOR
+            //   2509.../2560x1440、Android 12：`dumpsys input` 的 FocusedWindows 段为空、window
+            //   displays 里也没 mCurrentFocus）⇒ 原来是干等 20s 后"前台读不到"停手，点了 0 下。
+            //   游戏窗口自己报"我有焦点" ⇒ 前台就是游戏，比 dumpsys 更直接、也顺带少跑 shell。
+            if (runCatching { AgentApi.gameFocused() }.getOrNull() == true) break
             val p = Foreground.packageName()
             if (p == GameProcess.pkg()) break
             front = p ?: "读不到"
@@ -155,6 +174,12 @@ object Navigator {
         var lastDlgSig: String? = null
         var dlgTapN = 0
         var agentWaitAt = 0L
+        // ★2026-11-28：游戏原生页（AutoLogin/Welcome/公告）连续处理了多少轮（见下方原生页分支）
+        var overlayRounds = 0
+        // ★2026-11-28：直调导航按钮的重试记账（同一页/同一按钮最多直调 3 次，之后退回坐标点击）
+        var pressSig: String? = null
+        var pressN = 0
+        var notReadyN = 0            // ★2026-11-29："直调等页面就绪"的轮数（只用于降频日志）
         repeat(maxRounds) {
             // ★2026-11-12（用户）：**注入完成前不算"页面停留"** —— 拉起游戏 → 等映射 → 注入 →
             //   回连 → ready 这一段页面当然一直不变，不能因此触发 [PAGE_STUCK_RESTART_MS] 的
@@ -211,6 +236,32 @@ object Navigator {
                 if (vid !in TAP_CENTER_VIEWS) stuck++
             }
 
+            // ★★2026-11-28（用户："不要插重读取，用轻读取"）：这里只做**轻判据 + 轻动作**。
+            //   判据 = agent 的 Unity `isFocused`（进程内、微秒级；超时 800ms）。
+            //   情形：前台包名仍是游戏（上面的闸门已确认），但 Unity 失焦、且这一页已经停了几秒
+            //   ⇒ 上面盖着游戏自己的**原生页**（点屏幕触发登录后的 AutoLogin / Welcome / 公告）。
+            //   这时 agent 读到的 viewId / UI 树都是底下那层旧数据（实测 rawWalk access violation），
+            //   **绝不能按 Unity 坐标点**；只做轻动作：点弹窗外 → 还不行就 BACK（=取消）。
+            if (SystemClock.elapsedRealtime() - pageSince >= 3_000L &&
+                vid !in TAP_CENTER_VIEWS && vid != 0 && vid != 2
+            ) {
+                val unityFocused = runCatching { AgentApi.gameFocused() }.getOrNull()
+                if (unityFocused == false) {
+                    overlayRounds++
+                    val did = runCatching { NativeOverlay.nudge(input, overlayRounds) }.getOrNull()
+                    if (did != null && (overlayRounds == 1 || overlayRounds % 5 == 0)) {
+                        AppState.addLog("疑似原生页盖住 Unity（失焦 ${viewLabel(vid)}）→ $did")
+                    }
+                    pageSince = SystemClock.elapsedRealtime()   // 不算卡页
+                    stuck = 0
+                    delay(800)
+                    if (overlayRounds < OVERLAY_MAX_ROUNDS) return@repeat
+                    AppState.addLog("[!] 疑似原生页处理 $overlayRounds 轮仍未恢复 → 交给卡页判定")
+                } else {
+                    overlayRounds = 0
+                }
+            }
+
             // ★2026-11-12（用户："25s 没到下个页面就直接重启进程"）：
             //   同一页面停留超过 [PAGE_STUCK_RESTART_MS] ⇒ 直接 kill（注入器会重新拉起+注入），
             //   不再靠"点别的位置"去猜 —— 停在标题页/加载页本身就是游戏侧卡住。
@@ -237,6 +288,7 @@ object Navigator {
                 // ★文案（2026-10-30）：原来写"不点出发，这一步到此结束"，下一行迷宫状态机就点了出发，
                 //   日志看起来自相矛盾。真实语义 = 本阶段只负责"点到 top"，出发交给迷宫状态机。
                 AppState.addLog("已到「黎明界 top」${viewLabel(vid)} → 本阶段到此结束，交给迷宫状态机（接下来会点出发）")
+                AppState.addLog("启动耗时：从开始导航到 259 用了 ${navElapsed()}ms")
                 return true
             }
 
@@ -246,6 +298,7 @@ object Navigator {
             //   ⚠264 仍然要"不必回 259"（2026-10-17：自愈后停在地图，回 259 再出发既慢又可能新开一局）。
             if (vid == 264) {
                 AppState.addLog("已在迷宫地图 ${viewLabel(vid)} → 不必回到 259，直接交给迷宫状态机")
+                AppState.addLog("启动耗时：从开始导航到 264 用了 ${navElapsed()}ms")
                 return true
             }
             if (vid in 260..265) {
@@ -258,11 +311,15 @@ object Navigator {
                 }
             }
 
-            // ① 有通用对话框（公告/提示）先点掉，再谈别的
+            // ① 有弹窗（公告/活动/提示）先关掉，再谈别的
+            //   ★★2026-11-28（实测）：弹窗**可能在任意时刻才弹出来**（HOME 之后 ~8s 才弹 DialogCommonFullSize），
+            //   所以不能"进 HOME 时查一次就锁死"。这里**每轮先用 33ms 的 `labDlgKids` 数层数**，
+            //   确实有层才去读按钮（`labDlgBtn` 169ms）——残留窗口会让整个现场不可用
+            //   （14:20 事故：viewId=5 但 UI 树全是坏指针、坐标点全打空、rawWalk access violation）。
             //   ★★加载/瞬态页**不查**（2026-10-17 第四次卡死）：游戏刚注入、页面还是 `NONE(0)`（加载中）时，
             //   这一句会去调 `dialog()` = **DialogArea 子树遍历** ⇒ 实测直接把 agent 卡死（连 `ready` 都不回）、
             //   导航僵住 90s+ ✗。这些页只"等它自己变"/点中心 ✓（`SPLASH/TITLE` 本来也是这么处理的）。
-            val dlg = if (vid in NO_HEAVY_VIEWS) null else dialogConfirmButton()
+            val dlg = if (vid in NO_HEAVY_VIEWS || dlgLayers() == 0) null else dialogConfirmButton()
             if (dlg != null) {
                 val sig = "${dlg.first}@${dlg.second},${dlg.third}"
                 if (sig == lastDlgSig) dlgTapN++ else { lastDlgSig = sig; dlgTapN = 1 }
@@ -275,9 +332,18 @@ object Navigator {
                         )
                     }
                 } else {
-                    // ★点完**探到对话框没了**就往下走（不再固定 delay 700）
-                    tapUntilChange(input, dlg.second, dlg.third, "对话框「${dlg.first}」", vid,
-                        reRead = { dialogConfirmButton()?.let { it.second to it.third } })
+                    // ★★2026-11-28：弹窗按钮也**直调优先**（实测 DialogCommonFullSize 的 OneButtonWhite
+                    //   直调有效、一次到位；坐标点在全屏公告上容易被原生页吃掉）。直调不中再退坐标。
+                    val direct = runCatching { AgentApi.pressNode(dlg.first, "dialog") }.getOrNull()
+                        ?.optBoolean("ok") == true || pressByName(dlg.first) == PressResult.OK
+                    if (direct) {
+                        AppState.addLog("对话框「${dlg.first}」（直调关闭）")
+                        delay(400)
+                    } else {
+                        // ★点完**探到对话框没了**就往下走（不再固定 delay 700）
+                        tapUntilChange(input, dlg.second, dlg.third, "对话框「${dlg.first}」", vid,
+                            reRead = { dialogConfirmButton()?.let { it.second to it.third } })
+                    }
                     return@repeat
                 }
             }
@@ -285,6 +351,47 @@ object Navigator {
             // ② 按页面点对应的具名按钮
             val btnName = STEP_BUTTON[vid]
             if (btnName != null) {
+                // ★★2026-11-28（用户提出）：**直调优先** —— 走游戏内部的 `EventDelegate`，不经过输入系统，
+                //   所以"屏幕上盖了什么"理论上绕得过去（`冒险`→`黎明界迷宫` 两跳就可以从 HOME 直接走到 259）。
+                //   同一页/同一按钮最多直调 3 次，之后照旧退回坐标点击（防 Unity 被原生页 pause 时死磕）。
+                // ★★2026-11-28（实测）：页面刚切过来 **0.14s** 就直调 ⇒ 按钮所在容器还在做入场动画，
+                //   这次投递**没生效**（日志 23:45:41.300 第 1 次 → 等满 8s → 49.607 第 2 次才成）。
+                //   所以"切页后先稳 [PAGE_SETTLE_MS] 再动手"，避免白白浪费一次 8s 兜底。
+                // ★★2026-11-29（bug 修复）：**稳态等待必须放在计数之前** —— 原来先 `pressN++` 再等待，
+                //   等就绪的 4 轮把 pressN 顶到 4 ⇒ 直接跳过直调去点坐标（日志里既无"直调"也无"等就绪"）。
+                if (SystemClock.elapsedRealtime() - pageSince < PAGE_SETTLE_MS) {
+                    delay(150)
+                    return@repeat
+                }
+                val sig = "$vid|$btnName"
+                if (sig == pressSig) pressN++ else { pressSig = sig; pressN = 1 }
+                if (pressN <= 3) {
+                    val pr = runCatching { pressByName(btnName) }.getOrDefault(PressResult.NOT_READY)
+                    // ★2026-11-29（用户）：**没就绪就本轮不动**（不点坐标）；等弹窗关掉/页面加载完，
+                    //   下一轮再直调。只有真的等满 8s 才 GIVE_UP 退坐标。
+                    if (pr == PressResult.NOT_READY) {
+                        pressN--              // ★没就绪不算一次尝试（否则几轮等待就把次数耗光、直接退坐标）
+                        notReadyN++
+                        if (notReadyN % 10 == 1) {
+                            AppState.addLog("… 直调「$btnName」等页面就绪中（第 $notReadyN 轮，不点坐标）")
+                        }
+                        delay(200)
+                        return@repeat
+                    }
+                    if (pr == PressResult.OK) {
+                        AppState.addLog("导航：直调「$btnName」（${viewLabel(vid)}，第 $pressN 次）→ 等页面变")
+                        // ★★2026-11-28（实测）：切页要 **700~850ms**，原来固定 `delay(600)` 就进下一轮，
+                        //   读到的还是旧页面 ⇒ 同一颗按钮**又发一次**（日志里每步都是"第 1 次 + 第 2 次"）。
+                        //   改成**轮询等页面真的变**（最多 [DIRECT_SETTLE_MS]），变了立刻走；不变才让下一轮再判。
+                        val wd0 = SystemClock.elapsedRealtime()
+                        while (SystemClock.elapsedRealtime() - wd0 < DIRECT_SETTLE_MS) {
+                            delay(150)
+                            val v2 = currentViewId()
+                            if (v2 >= 0 && v2 != vid) break
+                        }
+                        return@repeat
+                    }
+                }
                 // ★同一条避让：加载/瞬态页不做 `find`（全树遍历 ✗ —— 它的 1.5s 遍历缓存一次也要几百 ms~2s）
                 val p = if (vid in NO_HEAVY_VIEWS) null else findNode(btnName)
                 if (p != null) {
@@ -414,6 +521,7 @@ object Navigator {
         val t0 = System.currentTimeMillis()
         val budgetMs = 30_000L
         var taps = 0
+        var nudge = 0                 // ★失焦时"关原生页"的次数（见点出发那段）
         var menuHits = 0
         var loadWait = 0L
         var lastSaid = ""
@@ -502,13 +610,37 @@ object Navigator {
                 delay(POLL_ENTER_MS)
                 continue
             }
+            // ★★2026-11-28（实测 + dump）：`labyrinth_thumb_start` 那个 GameObject 上**没有**按钮组件
+            //   （pressNode 报"不是标准按钮"），真正的按钮挂在 `ViewLabyrinthTop.challengeButton(+0xE8)`
+            //   的 `Button(+0x10)` 字段里 ⇒ **直调走字段**（`pressStartBtn`），不经过输入系统，
+            //   原生页盖着也能触发（21:16 那 20 次坐标点空就是这个原因）。
             taps++
-            tap(input, px, py, "出发（挑战中=是，第 $taps 次）")
+            val direct = runCatching { AgentApi.pressStartBtn() }.getOrNull()?.optBoolean("ok") == true
+            if (direct) {
+                AppState.addLog("出发（直调 challengeButton，第 $taps 次）")
+            } else {
+                // 直调不中 ⇒ 失焦时先做轻动作把上层关掉（点弹窗外 / BACK），别浪费 20 次坐标
+                if (runCatching { AgentApi.gameFocused() }.getOrNull() == false) {
+                    nudge++
+                    if (nudge == 1 || nudge % 3 == 0) {
+                        AppState.addLog("[!] 出发直调未中且游戏失焦（疑似原生页盖住）→ 先关掉它（第 $nudge 次）")
+                    }
+                    if (nudge <= MAX_NUDGE) {
+                        runCatching { NativeOverlay.nudge(input, nudge) }
+                        delay(700)
+                        continue
+                    }
+                }
+                tap(input, px, py, "出发（坐标，挑战中=是，第 $taps 次）")
+            }
             // ★2026-11-12（用户："点了一下出发，下一次点击已经 2 秒后"）：
             //   原来点完给 2.5s 反应窗口，页面没变就一直等到满 ⇒ 两次点击间隔 2s+。
             //   现在只等 [ENTER_TAP_SETTLE_MS]（800ms，4 拍×200ms）；没变化就回去**再点一次**。
+            // ★★2026-11-28（用户口径 + 实测）：**直调出发**是机制，后面是客户端加载（实测 ~2.9s 才到 264）；
+            //   等待只作应急兜底 ⇒ 直调给 [DIRECT_SETTLE_MS]（8s，一变就提前走），坐标点仍用 800ms。
+            val settleMs = if (direct) DIRECT_SETTLE_MS else ENTER_TAP_SETTLE_MS
             val w0 = System.currentTimeMillis()
-            while (System.currentTimeMillis() - w0 < ENTER_TAP_SETTLE_MS) {
+            while (System.currentTimeMillis() - w0 < settleMs) {
                 delay(POLL_ENTER_MS)
                 val v2 = currentViewId()
                 if (v2 == 264 || v2 != TARGET_VIEW) break
@@ -554,6 +686,25 @@ object Navigator {
      */
     private const val CENTER_VIEW_EXTRA_MS = 10_000L
 
+    /** ★2026-11-28：游戏原生页（AutoLogin/Welcome/公告）最多处理多少轮（×800ms ≈ 40s）后放行给"卡页重启" */
+    private const val OVERLAY_MAX_ROUNDS = 50
+
+    /** ★2026-11-28：259 点"出发"时失焦 ⇒ 最多尝试关几次上层（点弹窗外 / BACK），超过就照常坐标点 */
+    private const val MAX_NUDGE = 10
+
+    /**
+     * ★2026-11-28（用户口径）：**直调是机制、不是点击** —— 等待是"应急兜底"，不是正常节奏，
+     * 所以要给足时间，不能像点击那样 800ms 就判死再补一刀。
+     * 实现上仍按 `viewId` 轮询：页面一变**立刻**往下走（正常 0.7~3s），只有真没反应才等满这个上限。
+     */
+    private const val DIRECT_SETTLE_MS = 8_000L
+
+    /** ★2026-11-29：直调前最多等多久"页面变成可交互"（黑屏/加载/原生页让开），超时才退坐标 */
+    private const val DIRECT_WAIT_MS = 8_000L
+
+    /** ★2026-11-28：切页后等入场动画稳一下再直调（实测 0.14s 就按会打空） */
+    private const val PAGE_SETTLE_MS = 450L
+
     /**
      * ★旧：点「出发」前固定等 500ms（等 259 切屏动画）。
      * ★2026-11-12 停用：改为「坐标学一次 + 直点 + 点两次没进再重学」——不再靠时间等待，
@@ -585,6 +736,67 @@ object Navigator {
      * `GUIGroup_ButtonQuest`(243,794)（活动入口）排在底部导航 `ButtonQuest`(1076,1035) 前面，
      * 按"第一个匹配"点就会跳进活动页（246→249），越走越远。底部导航永远在最下方 ⇒ 取 y 最大。
      */
+    /**
+     * DialogArea 里当前**有几层弹窗**（`PartsDialogDarkFilter` 遮罩不算）。
+     *
+     * ★2026-11-28（用户）：层数一般都是 0 或 1，且下一层不会提前弹出来；
+     * 实测 `labDlgKids` 只要 **33ms**（只读 DialogArea 子节点的 active），
+     * 而 `labDlgBtn`（读顶层框名+按钮）**169ms** ⇒ 拿它当**便宜的前置判据**：没层就完全不碰 dialog 子树。
+     */
+    private suspend fun dlgLayers(): Int {
+        val kids = runCatching { AgentApi.labDlgKids() }.getOrNull()?.optJSONArray("kids") ?: return 0
+        var n = 0
+        for (i in 0 until kids.length()) {
+            val k = kids.optJSONObject(i) ?: continue
+            if (!k.optBoolean("active", false)) continue
+            if (k.optString("name").startsWith("PartsDialogDarkFilter")) continue
+            n++
+        }
+        return n
+    }
+
+    /**
+     * ★2026-11-28（用户提出）：**直调**一个按钮 —— 走游戏内部 `EventDelegate`，不经过输入系统，
+     * 所以"屏幕被原生页/弹窗盖住"理论上也绕得过去（`冒险` → `黎明界迷宫` 两跳即可从 HOME 走到 259）。
+     * 按 `findNode` 同一套根顺序（view/footer/layer/dialog，都是小树），全部未命中返回 false。
+     * @return true = 已触发 onClick（页面变化由调用方下一拍读 `viewId` 确认）
+     */
+    private enum class PressResult { OK, NOT_READY, GIVE_UP }
+
+    private suspend fun pressByName(nameRe: String): PressResult {
+        // ★★2026-11-29（用户指正）：**不是直调不行，是我们调早了** —— 刚进 HOME 时还在黑屏/加载，
+        //   这一下直调必然打空；以前"打空就转坐标"，看起来像"直调没用"。
+        //   ⇒ 页面没就绪就 **本轮不动**（NOT_READY，交给外层下一轮/先关弹窗），
+        //     只有真的等满 [DIRECT_WAIT_MS] 才 GIVE_UP 退坐标。
+        val t0 = SystemClock.elapsedRealtime()
+        var attempt = 0
+        while (SystemClock.elapsedRealtime() - t0 < DIRECT_WAIT_MS) {
+            // 有弹窗盖着 ⇒ 交给外层去关（下一轮再直调），本轮绝不点坐标
+            if (dlgLayers() > 0) return PressResult.NOT_READY
+            attempt++
+            val focused = runCatching { AgentApi.gameFocused() }.getOrNull()
+            if (focused == null) return PressResult.NOT_READY        // 读不到焦点，下一轮再看
+            if (focused == false) {                                 // 黑屏/原生页还盖着
+                delay(300)
+                continue
+            }
+            for (root in arrayOf("view", "footer", "layer", "dialog")) {
+                val pr = runCatching { AgentApi.pressNode(nameRe, root, timeoutMs = 1_500L) }.getOrNull()
+                if (pr?.optBoolean("ok") == true) {
+                    if (attempt > 1) {
+                        AppState.addLog(
+                            "直调「$nameRe」第 $attempt 拍命中（等了 ${SystemClock.elapsedRealtime() - t0}ms）",
+                        )
+                    }
+                    return PressResult.OK
+                }
+            }
+            delay(300)
+        }
+        AppState.addLog("[!] 直调「$nameRe」等了 ${DIRECT_WAIT_MS}ms 仍未就绪 → 退回坐标点击")
+        return PressResult.GIVE_UP
+    }
+
     private suspend fun findNode(nameRe: String): Pair<Int, Int>? {
         // ★2026-11-12（用户："缓存不可靠，直接换成轻读取"）：
         //   原来 `AgentApi.findList(nameRe)` 走**整棵 UI 树**（实测 661 节点 ≈1.8s，还靠 1.5s 遍历缓存兜）。

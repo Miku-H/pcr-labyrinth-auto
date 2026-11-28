@@ -15,6 +15,12 @@ enum class GameServer(
     val displayName: String,
     val packageName: String,
     val isChannelServer: Boolean,
+    /**
+     * ★2026-11-28（用户要求）：是否出现在「服务器」下拉里。
+     * `false` = **不可选**（不出现在选项列表），但已存量的账号仍能正常显示/使用该服务器。
+     * 目前只有应用宝服被关掉。
+     */
+    val selectable: Boolean = true,
 ) {
     CN_BILIBILI("cn-bilibili", "国服 Bilibili", "com.bilibili.priconne", isChannelServer = false),
     CN_XIAOMI("cn-xiaomi", "小米渠道服", "com.bilibili.priconne.mi", isChannelServer = true),
@@ -25,7 +31,11 @@ enum class GameServer(
     CN_4399("cn-4399", "4399 渠道服", "com.bilibili.priconne.m4399", isChannelServer = true),
     CN_MUMU("cn-mumu", "MuMu 渠道服", "com.bilibili.priconne.yofun.mumu", isChannelServer = true),
     // 应用宝渠道包不沿用 com.bilibili.priconne.* 命名，运营方同为上海幻电。
-    CN_TENCENT("cn-tencent", "应用宝渠道服", "com.tencent.tmgp.bilibili.priconne", isChannelServer = true),
+    // ★2026-11-28（用户要求）：应用宝服**在服务器选项里不可选**（下拉不显示），存量账号仍可用。
+    CN_TENCENT(
+        "cn-tencent", "应用宝渠道服", "com.tencent.tmgp.bilibili.priconne",
+        isChannelServer = true, selectable = false,
+    ),
     ;
 
     companion object {

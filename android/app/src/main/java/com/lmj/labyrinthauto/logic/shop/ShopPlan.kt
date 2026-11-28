@@ -414,6 +414,18 @@ class ShopPlan(
         return "其他" to null
     }
 
+    /**
+     * ★2026-11-24：商品 rewardId → **游戏里显示的名字**（遗物取 rank.name、印记取 shop_items.name）。
+     * 用于购买确认框的"清单要买 vs 框里展示"一致性校验：确认框里的 `ItemNameLabel` 就是这个文本。
+     */
+    fun shopItemName(rewardId: Any?): String? {
+        val r = tables.rk(rewardId)
+        if (r != null) return r.optString("name").ifEmpty { null }
+        val s = tables.si(rewardId)
+        if (s != null) return s.optString("name").ifEmpty { null }
+        return null
+    }
+
     /** PC 版 `shop_value_of`(4444) */
     fun shopValueOf(kind: String?): Int = when {
         kind != null && kind.endsWith("遗物") -> SHOP_VALUE["遗物"]!!

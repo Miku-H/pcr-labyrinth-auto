@@ -143,7 +143,9 @@ object AccessCapture {
         // ★架构闸门（2026-10-29 实测定案）：注入硬依赖 x86_64 —— ARM 走 Houdini 转译时，
         //   x86_64 宿主进程的模块表里根本没有 libil2cpp.so，注入"成功"也摸不到 il2cpp。
         //   不是 x86_64 就用设备内已有的 base.apk 本地重装一次（零下载、不联网、保存档、实测 8s）。
-        //   这比去改 MuMu 的 abi-select 表靠谱：那张表只在"装"的时候生效，且 /system 只读改不动。
+        //   ★2026-11-24：abi-select 配置不再"完全不管"—— 重装成功后 [AbiRepair.pinConfig] 会顺手把
+        //   /data/system/etc 那份覆盖版配置行钉成 x86_64（/system 是只读基线，跳过），
+        //   这样商店自动更新后不会又回到 arm64。配置只影响"以后安装"，当前架构仍由这次重装决定。
         step("检查游戏架构…")
         val abi = AbiRepair.ensure(pkg)
         if (!abi.ok) {

@@ -188,6 +188,27 @@ object InGameRestart {
         return last
     }
 
+    /**
+     * ★2026-11-24（实测 bug：失败页撤退链在「撤退（无报酬）」一步断掉，只用了 343ms）：
+     *   三键确认窗 `DialogCommonSmall` 弹出后，按钮组可能还在**入场动画/构建中** ⇒ 一次性
+     *   `pressNode` 报"没找到匹配节点"，而 [pressStep] 只对"投递超时"重试 ⇒ 直接回退杀进程。
+     *   这里补一个"找不到就先等等"的短轮询（**节点没找到 = 没点过，重试不会重复提交**）。
+     */
+    private suspend fun pressStepWait(nameRe: String, root: String? = null, totalMs: Long = 2_500L): JSONObject? {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        var last: JSONObject? = null
+        while (true) {
+            last = pressStep(nameRe, root)
+            if (last?.optBoolean("ok") == true) return last
+            val err = last?.optString("err").orEmpty()
+            // 只有"节点还没出现/没激活"才值得等；其它失败（无响应等）照旧立刻回退
+            val retryable = err.contains("没找到匹配节点") || err.contains("未激活") || err.contains("不在屏内")
+            if (!retryable) return last
+            if (android.os.SystemClock.elapsedRealtime() - t0 >= totalMs) return last
+            delay(400)
+        }
+    }
+
     /** 现场收敛循环的轮数上限（编组页→预览页→地图→259，每层一步，留足余量） */
     private const val CONVERGE_ROUNDS = 10
 
@@ -269,7 +290,7 @@ object InGameRestart {
      * 预览页与裸地图共用这条链（按钮是地图 HUD 自己的部件，现场一致，无需区分）。
      */
     private suspend fun retreatViaHud(): Boolean {
-        val r = pressStep("^LabyrinthRetireButton$")
+        val r = pressStepWait("^LabyrinthRetireButton$")
         if (r?.optBoolean("ok") != true) {
             AppState.addLog("撤退（游戏内）：HUD「撤退」直调没成（${r?.optString("err") ?: "无响应"}）→ 回退")
             return false
@@ -278,7 +299,7 @@ object InGameRestart {
             AppState.addLog("撤退（游戏内）：点了 HUD「撤退」但确认窗没弹出来 → 回退")
             return false
         }
-        val c = pressStep("^TwoButtonRight$", "dialog")
+        val c = pressStepWait("^TwoButtonRight$", "dialog")
         if (c?.optBoolean("ok") != true) {
             AppState.addLog("撤退（游戏内）：撤退确认直调没成（${c?.optString("err") ?: "无响应"}）→ 回退")
             return false
@@ -298,7 +319,7 @@ object InGameRestart {
      * → 等 259。
      */
     private suspend fun retreatFromFailPageDirect(): Boolean {
-        val end = pressStep("^UIButton_UnitList$", "dialog")
+        val end = pressStepWait("^UIButton_UnitList$", "dialog")
         if (end?.optBoolean("ok") != true) {
             AppState.addLog("撤退（游戏内）：失败页「结束」直调没成（${end?.optString("err") ?: "无响应"}）→ 回退")
             return false
@@ -307,7 +328,7 @@ object InGameRestart {
             AppState.addLog("撤退（游戏内）：点了「结束」但确认窗没弹出来 → 回退")
             return false
         }
-        val c = pressStep("^ThreeButtonCenter$", "dialog")
+        val c = pressStepWait("^ThreeButtonCenter$", "dialog")
         if (c?.optBoolean("ok") != true) {
             AppState.addLog("撤退（游戏内）：「撤退（无报酬）」直调没成（${c?.optString("err") ?: "无响应"}）→ 回退")
             return false
@@ -319,7 +340,7 @@ object InGameRestart {
             if (AgentApi.viewId() == 259) break
             val sig = AgentApi.uiSig()
             if (sig?.optString("top").orEmpty().startsWith("DialogCommonSmall")) {
-                pressStep("^TwoButtonRight$", "dialog")
+                pressStepWait("^TwoButtonRight$", "dialog")
                 confirmed = true
             }
             delay(300)

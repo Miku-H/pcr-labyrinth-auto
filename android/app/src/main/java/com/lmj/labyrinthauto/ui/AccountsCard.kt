@@ -384,8 +384,10 @@ private fun AccountEditor(
         //   "一页不够显示全部 9 项，用户看不出能拖动怎么办"）。原先固定 60% 屏高，横屏下必然截断；
         //   现在先量出按钮在窗口里的位置，用真实剩余空间来定高度，能放下就不滚。
         val screenH = LocalConfiguration.current.screenHeightDp.dp
+        // ★2026-11-28（用户要求）：应用宝服不可选 ⇒ 下拉里不出现（`selectable = false`）
+        val serverChoices = remember { GameServer.entries.filter { it.selectable } }
         val itemH = 48.dp                                   // DropdownMenuItem 的最小行高
-        val wanted = itemH * GameServer.entries.size + 8.dp  // 9 项正好排满（含上下各 4dp 余量）
+        val wanted = itemH * serverChoices.size + 8.dp       // 项数 × 行高（含上下各 4dp 余量）
         val pad = 10.dp
         val availBelow = (screenH - with(density) { anchorRect.bottom.toDp() } - pad)
         val availAbove = (with(density) { anchorRect.top.toDp() } - pad)
@@ -446,7 +448,7 @@ private fun AccountEditor(
             ) {
                 Box {
                     Column(Modifier.verticalScroll(scroll)) {
-                        for (s in GameServer.entries) {
+                        for (s in serverChoices) {
                             DropdownMenuItem(
                                 text = { Text(s.displayName) },
                                 onClick = { pickServer(s) },

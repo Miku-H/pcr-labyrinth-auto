@@ -3,6 +3,7 @@ package com.lmj.labyrinthauto.frida
 import android.content.Context
 import com.lmj.labyrinthauto.core.AppState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
 
 /**
@@ -25,6 +26,14 @@ object FridaCore {
 
     @Volatile
     private var loadError: String? = null
+
+    /**
+     * ★2026-11-28：**注入串行化**。常驻注入循环、抓取（[com.lmj.labyrinthauto.capture.AccessCapture]）
+     * 等多条路径都可能调 [attachAndLoad]；并发对同一个进程 attach 会让目标线程被反复挂起，
+     * 游戏（带反作弊的客户端）在资产加载这种敏感时刻很容易直接 `exit(0)` 自退。
+     * 用一把锁保证同一时刻只有一次 attach+载入，第二路排队并写日志。
+     */
+    private val injectLock = Mutex()
 
     val available: Boolean get() = loaded
 
@@ -59,12 +68,20 @@ object FridaCore {
      */
     suspend fun attachAndLoad(remoteAddress: String, pid: Int, scriptPath: String, eternalize: Boolean = true): String {
         if (!loaded) return "运行组件没准备好：${loadError ?: "尚未初始化"}"
-        return withContext(Dispatchers.IO) {
-            try {
-                attachAndLoadAgent(remoteAddress, pid, scriptPath, eternalize)
-            } catch (t: Throwable) {
-                "native 调用异常：${t.message}"
+        if (!injectLock.tryLock()) {
+            AppState.addLog("注入：另一路注入正在进行 → 排队等它结束（避免并发 attach 把游戏挂死）")
+            injectLock.lock()
+        }
+        try {
+            return withContext(Dispatchers.IO) {
+                try {
+                    attachAndLoadAgent(remoteAddress, pid, scriptPath, eternalize)
+                } catch (t: Throwable) {
+                    "native 调用异常：${t.message}"
+                }
             }
+        } finally {
+            injectLock.unlock()
         }
     }
 

@@ -3555,6 +3555,10 @@ object MazeLoop {
     private var shopBuyStep = 0
     private var shopBuyAt = 0L
 
+    /** ★2026-11-24：同一 rid 连续"确认框道具不符"次数（只用于日志降频/告警，**不排除**该商品） */
+    private var shopVerifyRid: String? = null
+    private var shopVerifyN = 0
+
     /**
      * ★**成交对账**（2026-11-02 用户："链观测买到了正确的东西就行"）：链只能证明"交易完成了"，
      * 证明不了"买的是清单上那一件"——若槽位坐标错，点到隔壁商品也照样弹确认框、照样扣钱。
@@ -4109,6 +4113,8 @@ object MazeLoop {
                 //   ★2026-11-20：复用上面 probe 用的同一个 buyKey（含 4 层 page=2 的 Buy2_x）
                 pathKey = buyKey,
                 confirmPathKey = "ShopBuyConfirm|TwoButtonRight",   // ★2026-11-20：购买确认框（Middle 两按钮）
+                // ★2026-11-24：把"清单要买的道具名"带进去，确认框弹出后按结构路径读 ItemNameLabel 比对
+                verifyName = shopPlan.shopItemName(tgt.opt("rewardId")),
             )
             if (ok) {
                 // 动画链已走完（确认框→到账→回商店）⇒ **立即结算**，不等下一轮
@@ -4424,6 +4430,11 @@ object MazeLoop {
         return false
     }
 
+    /** 名字归一化（去颜色码/空格），供确认框道具名一致性比对 */
+    private fun normShopName(s: String?): String = s.orEmpty()
+        .replace(Regex("\\[[0-9A-Fa-f]{6}(,[0-9A-Fa-f]{6})?\\]"), "")
+        .replace("[-]", "").replace(" ", "").replace("　", "").trim()
+
     /**
      * 商店动作的「动画链」：点首下 → 等确认框**出现** → 点确认（点空补点）→ 等它**开始消失**。
      * @param expectReceipts true = 购买（之后有「购买完毕」；印记还多一个「角色加入」）
@@ -4445,6 +4456,11 @@ object MazeLoop {
          * 三种确认框结构不同（购买=Middle 两按钮 / 更新、关闭=Small 两按钮），由调用方各自指定。
          */
         confirmPathKey: String? = null,
+        /**
+         * ★2026-11-24：购买专用——"清单要买的道具名"。确认框弹出后按结构路径读 `ItemNameLabel` 比对，
+         * 不一致就**不点确认**（防"想买 A 却买到定向印记 B"）。刷新/关闭传 null 不校验。
+         */
+        verifyName: String? = null,
     ): Boolean {
         val baseBox = dlgBoxNow()
         val basePtr = baseBox?.optString("ptr").orEmpty()
@@ -4489,6 +4505,55 @@ object MazeLoop {
         // ★2026-11-19（日志精简）：不再打「确认框出现（…）」—— 正常流程必然出现，
         //   异常（没等到确认框 / 点了 N 次没消失）下面各有告警。
         val confirmPtr = b.optString("ptr")
+        // ★★2026-11-24（用户要求）：点确认前做"清单要买 vs 确认框展示"一致性校验 ——
+        //   按结构路径 `ShopBuyInfo|ItemName`（只认 dlg:DialogCommonMiddle 子树，绝不读底层商店同名标签）
+        //   读实际道具名，与期望名比对。不一致 ⇒ **不点确认**（撤销本次购买意图），让下一轮重新决策；
+        //   读不到（RPC 失败/路径失效）⇒ 保守起见也不点，打告警。杜绝"想买随机印记却买成定向印记"。
+        if (verifyName != null) {
+            val want = normShopName(verifyName)
+            if (want.isEmpty()) {
+                // 表里查不到道具名 ⇒ 无法比对，退回原有 confirmSold 校验（别因校验缺失卡住商店）
+                AppState.addLog("[!] 商店：$what 无期望名（$verifyName）→ 跳过确认框比对，靠已售/金币核对")
+            } else {
+                val shown = runCatching { AgentApi.labLabelAt("ShopBuyInfo|ItemName") }.getOrNull()
+                val shownText = shown?.optString("text").orEmpty()
+                val got = normShopName(shownText)
+                when {
+                    // ★一致 ⇒ 按原决策购买
+                    shown?.optBoolean("ok") == true && got.isNotEmpty() && got == want ->
+                        AppState.addLog("商店：$what 确认框道具核对通过（$shownText）")
+                    // ★不一致 ⇒ 说明这一下**点错了件**。先点「取消」关框，再 return 让下一轮
+                    //   `handleShop` 重新 `labShop` 读货架、重新定位想买的东西在哪（决策/清单不变、不排除）。
+                    //   ★必须主动点取消：否则下一轮通用弹窗白名单会把 `TwoButtonRight` 当挡路弹窗点掉
+                    //   ⇒ 等于把错误购买确认了（DIALOG_CONFIRM 含它）。
+                    shown?.optBoolean("ok") == true && got.isNotEmpty() -> {
+                        // 日志降频：同一 rid 连续不符只在前 3 次和每 10 次打一条（不排除商品、照常重试）
+                        val ridNow = shopPendRid
+                        if (ridNow != shopVerifyRid) { shopVerifyRid = ridNow; shopVerifyN = 0 }
+                        shopVerifyN++
+                        if (shopVerifyN <= 3 || shopVerifyN % 10 == 0) {
+                            AppState.addLog(
+                                "[!] 商店：$what 确认框道具不符（清单=$verifyName / 框内=$shownText，第 $shopVerifyN 次）" +
+                                    "→ 点取消，下一轮重读货架重新定位",
+                            )
+                        }
+                        runCatching {
+                            tapBoxButton(
+                                input, listOf("TwoButtonLeft"), "$what 取消",
+                                pathKey = "ShopBuyConfirm|TwoButtonLeft",
+                            )
+                        }
+                        shopBuyStep = 0; shopPendKind = null; shopPendGi = -1; shopPendRetry = 0
+                        return false
+                    }
+                    // 读不到框内文本（结构变了/agent 不支持）⇒ 打诊断，退回原校验，不新增卡死点
+                    else -> AppState.addLog(
+                        "[!] 商店：$what 确认框道具读不到（${shown?.optString("err").orEmpty().ifEmpty { "无返回" }}）" +
+                            "→ 跳过比对，靠已售/金币核对",
+                    )
+                }
+            }
+        }
         // ★2026-11-17（用户）：统一走默认 skipFirstHits=1（1×probeMs=150ms ≥ 原先 2×60=120ms）
         // ★2026-11-20：确认框也直调优先（购买=ShopBuyConfirm / 更新=ShopRerollConfirm / 关闭=ShopCloseConfirm）
         if (!tapBoxButton(input, confirmKeys, "$what 确认", pathKey = confirmPathKey)) {
@@ -10605,6 +10670,32 @@ object MazeLoop {
                 if (delivered(pr)) {
                     AppState.addLog("对话框「OneButtonWhite」（直调 pressNode@Small 已触发、Execute 抛异常 → 不补坐标）")
                     return true
+                }
+            } else if (top.removeSuffix("(Clone)") == "DialogLabyrinthEvent") {
+                // ★★2026-11-25（昨夜 5 次实测）：事件结束后顶框是 `DialogLabyrinthEvent` **空壳**，
+                //   能点的那颗 `OneButtonWhite` 其实属于**底下的** `DialogCommonBig` / `DialogCommonSmall`
+                //   （`dialog()` 的 learnedList 已证实：dlg=DialogCommonBig i=6 / DialogCommonSmall i=1）。
+                //   原来按顶框名分支 ⇒ 走不到直调、只能坐标点。这里补"底下壳"的直调。
+                for (k in listOf("ResultBig|OneButtonWhite", "SelectConfirm|OneButtonWhite")) {
+                    val pr = runCatching { AgentApi.labPathPress(k) }.getOrNull()
+                    if (pr?.optBoolean("ok") == true) {
+                        AppState.addLog("对话框「OneButtonWhite」（事件壳下直调 $k）")
+                        return true
+                    }
+                    if (delivered(pr)) {
+                        AppState.addLog("对话框「OneButtonWhite」（事件壳下直调 $k 已触发、Execute 抛异常 → 不补坐标）")
+                        return true
+                    }
+                }
+                // 两条固定路径都不中（Small 变体索引不同）⇒ 退"名字直调"，但**先 probe 确认只匹配 1 颗**
+                // 再投递（避免误点事件壳自己的/隐藏的同名按钮）。
+                val pb = runCatching { AgentApi.pressNode("^OneButtonWhite$", "dialog", probe = true) }.getOrNull()
+                if (pb?.optBoolean("ok") == true && pb.optInt("matches", 0) == 1) {
+                    val pr2 = runCatching { AgentApi.pressNode("^OneButtonWhite$", "dialog") }.getOrNull()
+                    if (pr2?.optBoolean("ok") == true || delivered(pr2)) {
+                        AppState.addLog("对话框「OneButtonWhite」（事件壳下直调 pressNode，matches=1）")
+                        return true
+                    }
                 }
             }
         }
