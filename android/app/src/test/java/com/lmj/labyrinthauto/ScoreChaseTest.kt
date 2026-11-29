@@ -1,7 +1,9 @@
 package com.lmj.labyrinthauto
 
+import com.lmj.labyrinthauto.logic.LogicRule
 import com.lmj.labyrinthauto.reroll.RerollSettings
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -37,5 +39,34 @@ class ScoreChaseTest {
     fun `空局的最低基础分`() {
         // 一个角色都没有也有固定分（踏破 + 三个 Boss）
         assertEquals(15_200, RerollSettings.scoreBaseOf(0, 0))
+    }
+
+    @Test
+    fun `EX敌人条件：预览页命中撤退，节点结束不命中`() {
+        val rule = LogicRule.Rule(
+            a = LogicRule.Atom.ExEnemyAtom(listOf(304404, 304809)),   // 岛鲸 / 幽灵领主
+            act = LogicRule.Act.Retreat,
+        )
+        val eng = LogicRule.Engine(listOf(rule))
+        // 节点结束（exEnemy=0）：EX 条件恒不成立
+        assertTrue(eng.fire(LogicRule.Ctx(3, emptyList(), 0)).isEmpty())
+        // 预览页命中其中一个敌人 ⇒ 撤退
+        val hit = eng.fire(LogicRule.Ctx(3, emptyList(), 304404))
+        assertEquals(1, hit.size)
+        assertTrue(hit[0].act is LogicRule.Act.Retreat)
+        // 别的敌人不命中
+        assertTrue(eng.fire(LogicRule.Ctx(3, emptyList(), 999999)).isEmpty())
+    }
+
+    @Test
+    fun `EX敌人条件：编解码往返`() {
+        val rules = listOf(
+            LogicRule.Rule(a = LogicRule.Atom.ExEnemyAtom(listOf(304404, 310707))),
+        )
+        val raw = LogicRule.encode(rules)
+        val back = LogicRule.decode(raw)
+        assertEquals(1, back.size)
+        assertTrue(back[0].a is LogicRule.Atom.ExEnemyAtom)
+        assertEquals(listOf(304404, 310707), (back[0].a as LogicRule.Atom.ExEnemyAtom).exIds)
     }
 }

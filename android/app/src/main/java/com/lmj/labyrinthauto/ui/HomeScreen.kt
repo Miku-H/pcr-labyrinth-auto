@@ -97,6 +97,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -803,31 +804,14 @@ private fun MazeTab(
                                         horizontalArrangement = Arrangement.spacedBy(gap),
                                     ) {
                                         for (g in rowIds) {
-                                            OutlinedTextField(
-                                                // ★★始终有内容（0 也算）：Compose 的 label 只有"框里有值/获得焦点"
-                                                //   才浮到边框上 ⇒ 空串时公会名会**缩回框内居中**，和「运行次数」不一致。
-                                                //   用户 2026-11-08："原来必须里面有内容才会在边缘显示，初始值设一个 0 吧"。
-                                                value = "${guildRuns[g]}",
-                                                onValueChange = { s ->
-                                                    val n = s.filter { it.isDigit() }.take(3).toIntOrNull() ?: 0
-                                                    onGuildRuns(
-                                                        guildRuns.copyOf().also { it[g] = n.coerceAtMost(999) },
-                                                    )
-                                                },
-                                                label = {
-                                                    Text(
-                                                        REROLL_GUILDS.firstOrNull { it.second == g }?.first ?: "$g",
-                                                        style = MaterialTheme.typography.labelSmall,
-                                                        maxLines = 1,
-                                                        overflow = TextOverflow.Clip,
-                                                        softWrap = false,
-                                                    )
-                                                },
-                                                singleLine = true,
-                                                textStyle = MaterialTheme.typography.bodyMedium,
-                                                // ★未开放的新公会：灰掉、不能填（已存的值保留，但不计入计划）
+                                            GuildRunField(
+                                                value = guildRuns[g],
+                                                label = REROLL_GUILDS.firstOrNull { it.second == g }?.first ?: "$g",
                                                 enabled = newGuildsOn || g < RerollSettings.NEW_GUILD_FROM,
                                                 modifier = Modifier.weight(1f),
+                                                onValue = { n ->
+                                                    onGuildRuns(guildRuns.copyOf().also { it[g] = n.coerceAtMost(999) })
+                                                },
                                             )
                                         }
                                     }
@@ -1305,6 +1289,7 @@ private fun ScoreChaseCard(context: Context) {
                 }
                 if (mode2 == EventRetreatRule.Mode.LOGIC) {
                     LogicRuleEditor(
+                        context = context,
                         rules = logicRules,
                         onChange = {
                             logicRules = it
@@ -1525,16 +1510,59 @@ private fun ConditionRow(
 // 条件原子 = 遇到事件（族 + 可选结果） / 变量(T1..T8、当前层数) [比较] 整数；
 // 动作 = 撤退 / token 加、减、设为。规则只在**节点结束时按顺序触发**（见 [LogicRule]）。
 
+/**
+ * 公会运行次数输入框（小号数字）。
+ * ★2026-11-29 用户：删空时别立刻显示 0（想输 4 会变 40）——编辑中允许空串（内部按 0），
+ * 失焦才回填显示 0。★label 只有"框里有值/获得焦点"才浮到边框上，失焦回填后始终有值（0 也算），
+ * 公会名不会缩回框内居中（用户 2026-11-08 的口径）。
+ */
+@Composable
+private fun GuildRunField(
+    value: Int,
+    label: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    onValue: (Int) -> Unit,
+) {
+    var draft by remember { mutableStateOf<String?>(null) }
+    OutlinedTextField(
+        value = draft ?: value.toString(),
+        onValueChange = { s ->
+            val filtered = s.filter { it.isDigit() }.take(3)
+            draft = filtered
+            onValue(filtered.toIntOrNull() ?: 0)
+        },
+        label = { Text(label, style = MaterialTheme.typography.labelSmall, maxLines = 1, overflow = TextOverflow.Clip, softWrap = false) },
+        singleLine = true,
+        textStyle = MaterialTheme.typography.bodyMedium,
+        enabled = enabled,
+        modifier = modifier.onFocusChanged { fs ->
+            if (fs.isFocused) {
+                if (draft == null) draft = value.toString()
+            } else if (draft != null) {
+                draft = null
+            }
+        },
+    )
+}
+
 /** 逻辑模式规则列表编辑器 */
 @Composable
 private fun LogicRuleEditor(
+    context: Context,
     rules: List<LogicRule.Rule>,
     onChange: (List<LogicRule.Rule>) -> Unit,
 ) {
     val families = remember { EventFamily.all }
+    val exGroups = remember {
+        LogicRule.ExEnemyCatalog.load { name ->
+            context.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }
+    }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            "规则按顺序执行：改 token 后后面的规则立刻看到新值；遇到「撤退」即停止。只在节点结束时判定。",
+            "规则按顺序执行：改 token 后后面的规则立刻看到新值；遇到「撤退」即停止。" +
+                "每个节点只判定一次：EX 战斗在预览页判（含事件里的 EX），其余在回地图时判。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1543,6 +1571,7 @@ private fun LogicRuleEditor(
                 index = i,
                 rule = rule,
                 families = families,
+                exGroups = exGroups,
                 onEdit = { nr -> onChange(rules.toMutableList().also { it[i] = nr }) },
                 onDelete = { onChange(rules.toMutableList().also { it.removeAt(i) }) },
             )
@@ -1575,6 +1604,7 @@ private fun LogicRuleRow(
     index: Int,
     rule: LogicRule.Rule,
     families: List<EventFamily.Family>,
+    exGroups: List<LogicRule.ExEnemyCatalog.Group>,
     onEdit: (LogicRule.Rule) -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -1594,29 +1624,32 @@ private fun LogicRuleRow(
         LogicAtomRow(
             atom = rule.a,
             families = families,
+            exGroups = exGroups,
             label = "",
             onEdit = { onEdit(rule.copy(a = it)) },
         )
         Spacer(Modifier.width(2.dp))
-        // 第二个条件的加/减按钮（原来是单独一行，现在并进来）
-        IconButton(
-            onClick = {
-                if (rule.b == null) {
-                    onEdit(rule.copy(b = LogicRule.Atom.CompareAtom(LogicRule.Variable.Tok(0), LogicRule.Op.EQ, 0),
-                        combine = LogicRule.Combine.AND))
-                } else {
-                    onEdit(rule.copy(b = null))
-                }
-            },
+        // 第二个条件的加/减按钮（★不用 IconButton：它强制 48dp 最小触摸区，圈会撑到 48dp 压住左右文字）
+        Box(
             modifier = Modifier
-                .size(22.dp)
-                .background(MaterialTheme.colorScheme.primaryContainer, CircleShape)
-                .border(1.dp, MaterialTheme.colorScheme.primary, CircleShape),
+                .size(18.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primaryContainer)
+                .border(1.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                .clickable {
+                    if (rule.b == null) {
+                        onEdit(rule.copy(b = LogicRule.Atom.CompareAtom(LogicRule.Variable.Tok(0), LogicRule.Op.EQ, 0),
+                            combine = LogicRule.Combine.AND))
+                    } else {
+                        onEdit(rule.copy(b = null))
+                    }
+                },
+            contentAlignment = Alignment.Center,
         ) {
             Icon(
                 if (rule.b == null) Icons.Filled.Add else Icons.Filled.Remove,
                 contentDescription = if (rule.b == null) "加第二个条件" else "去掉第二个条件",
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(12.dp),
                 tint = MaterialTheme.colorScheme.primary,
             )
         }
@@ -1630,6 +1663,7 @@ private fun LogicRuleRow(
             LogicAtomRow(
                 atom = rule.b!!,
                 families = families,
+                exGroups = exGroups,
                 label = "",
                 onEdit = { onEdit(rule.copy(b = it)) },
             )
@@ -1671,11 +1705,15 @@ private fun LogicRuleRow(
     }
 }
 
-/** 一个条件原子：类型下拉（事件 / 变量比较）+ 对应控件 */
+/** 条件原子第一层的类型下拉 */
+private enum class LogicAtomKind { EVENT, AREA, TOK, EX }
+
+/** 一个条件原子：类型下拉（遇到事件 / 当前层数 / 变量 / 遇到EX敌人）+ 对应控件 */
 @Composable
 private fun LogicAtomRow(
     atom: LogicRule.Atom,
     families: List<EventFamily.Family>,
+    exGroups: List<LogicRule.ExEnemyCatalog.Group>,
     label: String,
     onEdit: (LogicRule.Atom) -> Unit,
 ) {
@@ -1683,16 +1721,40 @@ private fun LogicAtomRow(
         if (label.isNotEmpty()) {
             Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(38.dp))
         }
+        val kind = when (atom) {
+            is LogicRule.Atom.EventAtom -> LogicAtomKind.EVENT
+            is LogicRule.Atom.CompareAtom ->
+                if (atom.v is LogicRule.Variable.Tok) LogicAtomKind.TOK else LogicAtomKind.AREA
+            is LogicRule.Atom.ExEnemyAtom -> LogicAtomKind.EX
+        }
         tinyEnumDropdown(
-            items = listOf(true, false),
-            selected = atom is LogicRule.Atom.EventAtom,
-            label = { if (it) "遇到事件" else "变量比较" },
-            onPick = { isEvent ->
-                onEdit(if (isEvent) {
-                    LogicRule.Atom.EventAtom(families.firstOrNull()?.eventIds ?: emptyList())
-                } else {
-                    LogicRule.Atom.CompareAtom(LogicRule.Variable.Area, LogicRule.Op.GE, 1)
-                })
+            items = LogicAtomKind.entries,
+            selected = kind,
+            label = { k ->
+                when (k) {
+                    LogicAtomKind.EVENT -> "遇到事件"
+                    LogicAtomKind.AREA -> "当前层数"
+                    LogicAtomKind.TOK -> "变量"
+                    LogicAtomKind.EX -> "遇到EX敌人"
+                }
+            },
+            onPick = { k ->
+                val cmp = atom as? LogicRule.Atom.CompareAtom
+                when (k) {
+                    LogicAtomKind.EVENT -> onEdit(
+                        LogicRule.Atom.EventAtom(families.firstOrNull()?.eventIds ?: emptyList()),
+                    )
+                    LogicAtomKind.AREA -> onEdit(
+                        LogicRule.Atom.CompareAtom(LogicRule.Variable.Area, cmp?.op ?: LogicRule.Op.GE, cmp?.n ?: 1),
+                    )
+                    LogicAtomKind.TOK -> {
+                        val i = (cmp?.v as? LogicRule.Variable.Tok)?.i ?: 0
+                        onEdit(LogicRule.Atom.CompareAtom(LogicRule.Variable.Tok(i), cmp?.op ?: LogicRule.Op.EQ, cmp?.n ?: 0))
+                    }
+                    LogicAtomKind.EX -> onEdit(
+                        LogicRule.Atom.ExEnemyAtom(exGroups.firstOrNull()?.ids ?: emptyList()),
+                    )
+                }
             },
         )
         Spacer(Modifier.width(4.dp))
@@ -1721,17 +1783,7 @@ private fun LogicAtomRow(
                 }
             }
             is LogicRule.Atom.CompareAtom -> {
-                tinyEnumDropdown(
-                    items = listOf(true, false),
-                    selected = atom.v is LogicRule.Variable.Tok,
-                    label = { isTok -> if (isTok) "变量" else "当前层数" },
-                    onPick = { isTok ->
-                        val nv = if (isTok) LogicRule.Variable.Tok((atom.v as? LogicRule.Variable.Tok)?.i ?: 0)
-                        else LogicRule.Variable.Area
-                        onEdit(atom.copy(v = nv))
-                    },
-                )
-                // token 变量可进一步选 T1..T8（当前层数没有这一步）
+                // 第一层已选「变量」时才出 T1..T8；「当前层数」没有这一步
                 if (atom.v is LogicRule.Variable.Tok) {
                     tinyEnumDropdown(
                         items = (0 until LogicRule.TOKEN_COUNT).toList(),
@@ -1747,6 +1799,17 @@ private fun LogicAtomRow(
                     onPick = { onEdit(atom.copy(op = it)) },
                 )
                 tinyNumField(value = atom.n) { onEdit(atom.copy(n = it)) }
+            }
+            is LogicRule.Atom.ExEnemyAtom -> {
+                InlineDropdown(
+                    items = exGroups.map { DropItem(it.name) },
+                    selected = exGroups.indexOfFirst { it.ids == atom.exIds },
+                    onPick = { k ->
+                        val g = exGroups.getOrNull(k) ?: return@InlineDropdown
+                        onEdit(atom.copy(exIds = g.ids))
+                    },
+                    maxWidth = 150.dp,
+                )
             }
         }
     }
@@ -1768,17 +1831,33 @@ private fun <T> tinyEnumDropdown(
     )
 }
 
-/** 逻辑规则编辑器里的行内整数输入（与行内下拉同款下划线小字，可负，最多 4 字符） */
+/**
+ * 逻辑规则编辑器里的行内整数输入（与行内下拉同款下划线小字，可负，最多 4 字符）。
+ * ★2026-11-29 用户：删空时别立刻显示 0（否则想输 4 会变成 40）——编辑中用 [draft] 允许空串，
+ * 失焦才回填显示 value。规则值本身仍是 Int（删空时按 0 处理并写回，只是显示层先不显）。
+ */
 @Composable
 private fun tinyNumField(value: Int, onValue: (Int) -> Unit) {
     val lineColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+    var draft by remember { mutableStateOf<String?>(null) }   // null = 没在编辑，显示 value；非 null = 正在编辑
     BasicTextField(
-        value = value.toString(),
-        onValueChange = { s -> onValue(s.filter { it.isDigit() || it == '-' }.take(4).toIntOrNull() ?: 0) },
+        value = draft ?: value.toString(),
+        onValueChange = { s ->
+            val filtered = s.filter { it.isDigit() || it == '-' }.take(4)
+            draft = filtered
+            onValue(filtered.toIntOrNull() ?: 0)
+        },
         singleLine = true,
         textStyle = MaterialTheme.typography.bodySmall.copy(color = MaterialTheme.colorScheme.primary),
         modifier = Modifier
             .width(44.dp)
+            .onFocusChanged { fs ->
+                if (fs.isFocused) {
+                    if (draft == null) draft = value.toString()   // 进入编辑：从当前值起
+                } else if (draft != null) {
+                    draft = null                                    // 离开编辑：回填显示真实 value（0 就显示 0）
+                }
+            }
             .drawBehind {
                 val y = size.height - 1.dp.toPx()
                 drawLine(lineColor, Offset(0f, y), Offset(size.width, y), 1.dp.toPx())

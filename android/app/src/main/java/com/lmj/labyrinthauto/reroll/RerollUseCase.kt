@@ -114,12 +114,29 @@ object RerollUseCase {
         }
     }
 
-    /** 网络类失败才重试；账号/凭证/验证码/维护/被拒这类重试也没用。 */
-    private fun isRetryableLoginFailure(message: String): Boolean =
-        message.contains("网络请求失败") ||
+    /**
+     * 网络类失败才重试；账号/凭证/验证码/维护/被拒这类重试也没用。
+     *
+     * ★2026-11-29（实测：整轮被一次瞬时 504 结束）：原来只认「网络请求失败 / Empty response /
+     *   超时 / timeout」，而实际文案是 **`网络连接失败：IOException: HTTP 504`** —— 是"连接失败"
+     *   不是"请求失败"，且没有"超时"字样 ⇒ 判成不可重试，第 1 次就结束整轮。
+     *   ⇒ 补齐连接类 + IOException + HTTP 5xx/429；仍然排除验证码/密码/维护这类"重试没用"的。
+     */
+    private fun isRetryableLoginFailure(message: String): Boolean {
+        val notRetryable = message.contains("验证码") || message.contains("密码") ||
+            message.contains("维护") || message.contains("封禁") || message.contains("凭据")
+        if (notRetryable) return false
+        if (Regex("HTTP\\s*(429|5\\d\\d)").containsMatchIn(message)) return true
+        return message.contains("网络请求失败") ||
+            message.contains("网络连接失败") ||
             message.contains("Empty response") ||
+            message.contains("IOException") ||
+            message.contains("ConnectException") ||
+            message.contains("SocketTimeout") ||
+            message.contains("连接中断") ||
             message.contains("超时") ||
             message.contains("timeout", ignoreCase = true)
+    }
 
     /**
      * ★**仅重新登录**（不刷开局），返回 true = [session] 已刷新。

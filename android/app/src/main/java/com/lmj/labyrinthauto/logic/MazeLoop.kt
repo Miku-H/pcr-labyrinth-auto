@@ -379,7 +379,7 @@ object MazeLoop {
         logicEngine.reset()                  // ★逻辑模式：8 个 token 每局从 0 开始（若是同局续接，下面 fire 时会按 enterId 读回）
         logicEngine.rules = RerollSettings.loadLogicRules(ctx)  // 开局读一次（中途改配置下局生效，token 语义才稳定）
         nodeEventFacts.clear()
-        logicFiredNode = null                // ★本局每个节点都能各 fire 一次
+        logicFiredNode = null                // ★本局每个节点都能各 fire 一次（EX 预览页 / 回地图 共用这把去重锁）
         logicRestoreTried = false            // ★cs128：续局恢复每局只试一次（见 [logicRuleFire]）
         logicEnterId = -1L
         MazeRetreat.resetReason()            // ★上局的撤退原因不能串到本局（归档 tag 要用）
@@ -914,8 +914,10 @@ object MazeLoop {
             //      ⇒ 战斗之上若已压着"我们认识的选取页/失败页"，就不走进战斗分支（PC 6113）。
             val inBattleBranch = st.optBoolean("inBattle", false) &&
                 BATTLE_INTERRUPT_PAGES.none { it in top }
-            // ★2026-11-13（用户）：**事件触发的战斗**（魔物竞技场 1105x 这类）直接从事件页进 BATTLE、
-            //   不走预览页 ⇒ 在这里补一条采样（"敌人编号" = 事件 id，事件决定打哪队敌人）。
+            // ★事件触发的战斗（魔物竞技场 1105x 这类）：这条**额外**按事件 id 记一条采样，
+            //   用来标记"这场是事件战斗"（战后遗物奖励要走 relic_event、EX 敌人条件也按预览页判）。
+            //   ★2026-11-29 更正旧注释：它**其实会走 DialogQuestDetail 预览页**（实测 11 次事件 1109
+            //   选极难后都进了预览页，questId=770321001 等 EX 档），并非"直接从事件页进 BATTLE 不走预览页"。
             //   只在「15s 内刚有事件」时记，避免普通战斗重复记账。
             if (inBattleBranch) {
                 if (!eventBattleSampled) {
@@ -3317,44 +3319,18 @@ object MazeLoop {
         val area = (st.opt("area") as? Number)?.toInt() ?: -1
         val blockId = st.optString("blockId", "")
         val nodeKey = "$area:$blockId"
-
-        // ★续局恢复：每局第一次 fire 时按 enterId 比对落盘快照（同局读回 / 新局从 0）
-        val eid = (st.opt("enterId") as? Number)?.toLong() ?: -1L
-        if (eid > 0L) logicEnterId = eid
-        if (!logicRestoreTried) {
-            logicRestoreTried = true
-            val snap = LogicTokenStore.load(ctx)
-            if (snap != null && eid > 0L && snap.enterId == eid) {
-                for (i in 0 until LogicRule.TOKEN_COUNT) {
-                    logicEngine.tokens[i] = snap.tokens[i].coerceIn(LogicRule.TOKEN_MIN, LogicRule.TOKEN_MAX)
-                }
-                logicFiredNode = snap.firedNode.ifEmpty { null }
-                AppState.addLog(
-                    "凹分条件 2（逻辑）续局恢复：enterId=$eid ｜ ${logicEngine.tokensState()} ｜ " +
-                        "上次 fire 节点=${logicFiredNode ?: "无"}",
-                )
-            } else if (snap != null && eid > 0L) {
-                AppState.addLog(
-                    "凹分条件 2（逻辑）新局：enterId=$eid（快照是 ${snap.enterId}）→ token 从 0 开始",
-                )
-                LogicTokenStore.clear(ctx)
-            }
-        }
-
         if (nodeKey == logicFiredNode) return
-        logicFiredNode = nodeKey
-        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts))
-        nodeEventFacts.clear()
-        // ★写穿落盘：每个节点 fire 后都存（含"无命中"的节点——firedNode 也要记，防重启重复 fire）
-        if (logicEnterId > 0L) {
-            LogicTokenStore.save(ctx, logicEnterId, logicEngine.tokens, logicFiredNode ?: "")
-        }
+        logicRestoreIfNeeded(ctx, st)
+        if (nodeKey == logicFiredNode) return   // 续局恢复后可能读回已 fire 节点
+
+        // ★回地图时点：exEnemy=0（EX 条件只在预览页成立）；EX 战斗已在预览页判过 ⇒ 这里被去重跳过
+        val fired = logicFireCore(area, nodeKey, exEnemy = 0)
         if (fired.isEmpty()) {
             if (!saidLogicMode2) {
                 saidLogicMode2 = true
                 AppState.addLog(
-                    "[i] 凹分条件 2：逻辑模式已启用（${logicEngine.rules.size} 条规则，节点结束时判定）" +
-                        "｜本节点无命中 ${logicEngine.tokensState()}",
+                    "[i] 凹分条件 2：逻辑模式已启用（${logicEngine.rules.size} 条规则，" +
+                        "回地图 / EX预览页两个时点，每节点只判一次）｜本节点无命中 ${logicEngine.tokensState()}",
                 )
             }
             return
@@ -3422,6 +3398,98 @@ object MazeLoop {
         // ★结果 id 归一（老数据存的是具体 rid）
         val canon = EventFamily.canonical(out.resultId) ?: return out.copy(resultId = 0, useResult = false)
         return if (canon != out.resultId) out.copy(resultId = canon) else out
+    }
+
+    /**
+     * 逻辑模式：**每局第一次 fire 前**按 enterId 比对落盘快照（同局续接读回 token / 新局从 0）。
+     * [logicRuleFire]（回地图）与 [logicExPreviewCheck]（EX 预览页）共用，谁先 fire 谁做。
+     */
+    private fun logicRestoreIfNeeded(ctx: android.content.Context, st: JSONObject) {
+        val eid = (st.opt("enterId") as? Number)?.toLong() ?: -1L
+        if (eid > 0L) logicEnterId = eid
+        if (logicRestoreTried) return
+        logicRestoreTried = true
+        val snap = LogicTokenStore.load(ctx)
+        if (snap != null && eid > 0L && snap.enterId == eid) {
+            for (i in 0 until LogicRule.TOKEN_COUNT) {
+                logicEngine.tokens[i] = snap.tokens[i].coerceIn(LogicRule.TOKEN_MIN, LogicRule.TOKEN_MAX)
+            }
+            logicFiredNode = snap.firedNode.ifEmpty { null }
+            AppState.addLog(
+                "凹分条件 2（逻辑）续局恢复：enterId=$eid ｜ ${logicEngine.tokensState()} ｜ " +
+                    "上次 fire 节点=${logicFiredNode ?: "无"}",
+            )
+        } else if (snap != null && eid > 0L) {
+            AppState.addLog(
+                "凹分条件 2（逻辑）新局：enterId=$eid（快照是 ${snap.enterId}）→ token 从 0 开始",
+            )
+            LogicTokenStore.clear(ctx)
+        }
+    }
+
+    /**
+     * 逻辑模式 fire 的**公共核**：按 nodeKey 去重置位 → 用主引擎跑**全部规则**（含改 token）→
+     * 清事件事实 → 写穿落盘。两个判定时点（EX 预览页 / 回地图）都走这里，因此同一节点只 fire 一次：
+     * ★2026-11-29 用户口径：EX 战斗（含事件里的 EX）在预览页判定后，**回地图那次不再判**。
+     *
+     * @param exEnemy 当前 EX 敌人 unitId（0 = 非 EX 预览页；只有 ExEnemyAtom 会用到，其他规则不受影响）
+     */
+    private fun logicFireCore(area: Int, nodeKey: String, exEnemy: Int): List<LogicRule.Fired> {
+        logicFiredNode = nodeKey
+        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy))
+        nodeEventFacts.clear()
+        if (logicEnterId > 0L && appCtx != null) {
+            LogicTokenStore.save(appCtx!!, logicEnterId, logicEngine.tokens, logicFiredNode ?: "")
+        }
+        return fired
+    }
+
+    /**
+     * ★凹分条件 2 逻辑模式·**EX 敌人预览页时点**（2026-11-29 用户）：与"回地图"同级的**完整判定**——
+     * 读到 questId 命中 EX 档时，用主引擎跑**全部规则**、token 真写回；命中「撤退」⇒ 当场按
+     * 「失败 3 次」同款方式撤退（[MazeRetreat.request]，本局作废不消耗次数）。
+     * 因为与回地图共用 [logicFiredNode] 去重，事件里的 EX 战斗在预览页判完后，本次事件后不再判。
+     *
+     * @return true = 已触发撤退，调用方（[handleQuestDetail]）应立即 return 不再点「挑战」
+     */
+    private suspend fun logicExPreviewCheck(input: InputBackend, st: JSONObject): Boolean {
+        if (pendingEventRetreat != null || retreatRequested) return false
+        val ctx = appCtx ?: return false
+        if (!RerollSettings.loadScoreChaseOn(ctx)) return false
+        if (RerollSettings.loadScoreChaseMode2(ctx) != EventRetreatRule.Mode.LOGIC) return false
+        if (logicEngine.rules.isEmpty()) return false
+
+        // 确保 EX 档表已读（UI 编辑器可能从没打开过）
+        LogicRule.ExEnemyCatalog.load { name ->
+            ctx.assets.open(name).bufferedReader(Charsets.UTF_8).use { it.readText() }
+        }
+        val qid = st.opt("questId")?.toString()?.toIntOrNull() ?: 0
+        val exEnemy = LogicRule.ExEnemyCatalog.enemyOfQuest(qid)
+        if (exEnemy <= 0) return false       // 不是 EX 格：不占坑，回地图那次照常 fire
+
+        val area = (st.opt("area") as? Number)?.toInt() ?: -1
+        val blockId = st.optString("blockId", "")
+        val nodeKey = "$area:$blockId"
+        if (nodeKey == logicFiredNode) return false
+        logicRestoreIfNeeded(ctx, st)
+        if (nodeKey == logicFiredNode) return false   // 续局恢复后可能读回已 fire 节点
+
+        val fired = logicFireCore(area, nodeKey, exEnemy)
+        val where = "EX预览 questId=$qid 敌人=$exEnemy（节点${blockId} 层数$area）"
+        if (fired.isEmpty()) {
+            AppState.addLog("凹分条件 2（逻辑·EX预览）：$where 无命中 ｜ ${logicEngine.tokensState()}")
+            return false
+        }
+        AppState.addLog(
+            "凹分条件 2（逻辑·EX预览）：$where：" +
+                fired.joinToString("；") { it.log } + "｜${logicEngine.tokensState()}",
+        )
+        val last = fired.last()
+        if (last.act !is LogicRule.Act.Retreat) return false   // 只改 token：继续开战，token 已落盘
+        val detail = "逻辑模式·EX预览：${last.log}（$where）"
+        AppState.addLog("凹分条件 2（逻辑·EX预览）：$detail → 撤退")
+        MazeRetreat.request(input, ctx, MazeRetreat.Reason.EX_RULE, detail)
+        return true
     }
 
     /** 回到地图后，把 [pendingEventRetreat] 兑现成一次真正的撤退（统一走 [MazeRetreat]） */
@@ -8055,6 +8123,13 @@ object MazeLoop {
             //   一边去算队伍" —— 点挑战**之前**就把目标队伍算好，
             //   与「点挑战 → 等过场动画 → 读编组页」并行（后台只做纯计算，不占 agent 的 RPC 通道）。
             //   ⇒ 进编组页后 [handlePartyEdit] 直接命中缓存，省掉整整一次算法（~1 秒）。
+            // ★凹分逻辑·EX 预览页判定：命中「撤退」⇒ 当场按失败3次方式撤，不再开战
+            //   放在预计算之前，命中就直接返回（连队伍都不用算）
+            val exRetreat = runCatching {
+                fillIds(st)                                 // 补 questId（预览页读 EX 档要用）
+                logicExPreviewCheck(input, st)
+            }.getOrDefault(false)
+            if (exRetreat) return
             runCatching {
                 val preCtx = PartyPlan.partyCtx()          // 2 个 RPC：持有池 + 遗物技能值（大地图就能读）
                 // ★按需补 ids：预计算也要 questId（判断是不是 Boss 格）⇒ 分派读里没有，这里补一次

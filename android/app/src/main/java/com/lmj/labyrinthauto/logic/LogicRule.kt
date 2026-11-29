@@ -33,6 +33,59 @@ object LogicRule {
     const val TOKEN_MIN = 0
     const val TOKEN_MAX = 99
 
+    /**
+     * EX 敌人档位表（读 stages.json 的 `EX_*` 档；一个下拉项 = 一个档 = 一组敌人 unitId）。
+     * 只读一次缓存，UI 下拉与规则文本共用。多敌人档（野性角鹿等）命中其中任意一个都算。
+     */
+    object ExEnemyCatalog {
+        data class Group(val key: String, val name: String, val ids: List<Int>, val quests: List<Int>)
+
+        @Volatile
+        private var cached: List<Group>? = null
+        @Volatile
+        private var questToEnemy: Map<Int, Int> = emptyMap()   // questId → 该档第一个敌人 unitId
+
+        fun load(read: (String) -> String): List<Group> = cached ?: synchronized(this) {
+            cached ?: run {
+                val out = mutableListOf<Group>()
+                val q2e = HashMap<Int, Int>()
+                try {
+                    val d = org.json.JSONObject(read("stages.json"))
+                    val it = d.keys()
+                    while (it.hasNext()) {
+                        val key = it.next()
+                        if (!key.startsWith("EX_")) continue
+                        val v = d.optJSONObject(key) ?: continue
+                        val ids = mutableListOf<Int>()
+                        val enemies = v.optJSONArray("enemies") ?: org.json.JSONArray()
+                        for (i in 0 until enemies.length()) {
+                            val uid = enemies.optJSONObject(i)?.optInt("unitId") ?: 0
+                            if (uid != 0) ids += uid
+                        }
+                        if (ids.isEmpty()) continue
+                        val qs = mutableListOf<Int>()
+                        val quests = v.optJSONArray("quests") ?: org.json.JSONArray()
+                        for (i in 0 until quests.length()) {
+                            val q = quests.opt(i)?.toString()?.toIntOrNull() ?: continue
+                            qs += q
+                            q2e.putIfAbsent(q, ids[0])
+                        }
+                        val rawName = v.optString("name").ifEmpty { key }
+                        out += Group(key, rawName.replace(Regex("^EX · "), "").replace(Regex("（.*?）$"), ""), ids, qs)
+                    }
+                } catch (_: Exception) { /* 读不到就空表：不影响其它规则 */ }
+                out.toList().also { cached = it; questToEnemy = q2e }
+            }
+        }
+
+        /** 预览页 questId → 当前 EX 敌人 unitId（0 = 不是 EX 格 / 没读到） */
+        fun enemyOfQuest(questId: Int): Int = questToEnemy[questId] ?: 0
+
+        /** 规则文本反查名字（没 load 过就退成 id） */
+        fun labelOf(ids: List<Int>): String =
+            cached?.firstOrNull { it.ids == ids }?.name ?: "EX敌人${ids.firstOrNull() ?: 0}"
+    }
+
     /** token 显示名集中在这里，用户给出正式名称后只改这一处 */
     fun tokenName(i: Int): String = "T${i + 1}"
 
@@ -80,6 +133,12 @@ object LogicRule {
 
         /** [v] [op] [n] */
         data class CompareAtom(val v: Variable, val op: Op = Op.EQ, val n: Int = 0) : Atom()
+
+        /**
+         * 遇到 EX 敌人（一个下拉项 = 一个 EX 档 = [exIds] 一组敌人 unitId，命中任意一个即成立）。
+         * ★只在**预览页**时点判定（[Ctx.exEnemy] > 0），节点结束时 exEnemy=0 ⇒ 恒不成立。
+         */
+        data class ExEnemyAtom(val exIds: List<Int>) : Atom()
     }
 
     /**
@@ -121,8 +180,11 @@ object LogicRule {
         val unitGain: Int? = null,
     )
 
-    /** 一次 fire 的上下文 */
-    data class Ctx(val area: Int, val events: List<EventFact>)
+    /**
+     * 一次 fire 的上下文。
+     * [exEnemy] = 预览页读到的当前 EX 敌人 unitId（0 = 非预览页 / 不是 EX 格）。
+     */
+    data class Ctx(val area: Int, val events: List<EventFact>, val exEnemy: Int = 0)
 
     /** fire 的结果：命中第几条规则 + 动作 + 给日志的一句话 */
     data class Fired(val index: Int, val act: Act, val log: String)
@@ -188,6 +250,7 @@ object LogicRule {
                 }
                 atom.op.test(v, atom.n)
             }
+            is Atom.ExEnemyAtom -> ctx.exEnemy > 0 && ctx.exEnemy in atom.exIds
         }
 
         /** 本节点任一事件满足 (事件 id + 可选结果) 即成立 */
@@ -230,6 +293,7 @@ object LogicRule {
             else "遇到【$fam】"
         }
         is Atom.CompareAtom -> "${variableName(a.v)} ${a.op.cn} ${a.n}"
+        is Atom.ExEnemyAtom -> "遇到【${ExEnemyCatalog.labelOf(a.exIds)}】"
     }
 
     fun actText(a: Act): String = when (a) {
@@ -295,6 +359,11 @@ object LogicRule {
             })
             .put("o", a.op.key)
             .put("n", a.n)
+        is Atom.ExEnemyAtom -> {
+            val es = JSONArray()
+            a.exIds.forEach { es.put(it) }
+            JSONObject().put("t", "x").put("e", es)
+        }
     }
 
     private fun decodeAtom(o: JSONObject?): Atom? {
@@ -316,6 +385,12 @@ object LogicRule {
                     }
                 }
                 Atom.CompareAtom(v, Op.of(o.optString("o")), o.optInt("n", 0))
+            }
+            "x" -> {
+                val es = o.optJSONArray("e")
+                val ids = mutableListOf<Int>()
+                if (es != null) for (k in 0 until es.length()) (es.opt(k) as? Number)?.toInt()?.let { ids += it }
+                if (ids.isEmpty()) null else Atom.ExEnemyAtom(ids)
             }
             else -> null
         }

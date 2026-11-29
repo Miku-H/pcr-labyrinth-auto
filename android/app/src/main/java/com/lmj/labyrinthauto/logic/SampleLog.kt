@@ -71,9 +71,10 @@ object SampleLog {
     }
 
     /**
-     * ★2026-11-13（用户）：**事件触发的战斗**（魔物竞技场 1105x 这类）——它直接从事件页进 `BATTLE`，
-     *   不走预览页 ⇒ 没有 `questId`；"敌人编号"就是事件 id（事件决定打哪队敌人）。
-     *   写进 `battle_samples.jsonl`，`type=battle_event`。
+     * 事件触发的战斗（魔物竞技场 1105x 这类）：额外按**事件 id**记一条，标记"这场是事件战斗"
+     * （战后遗物奖励据此走 `relic_event`）。写进 `battle_samples.jsonl`，`type=battle_event`。
+     * ★2026-11-29 更正旧注释：它**其实会走 DialogQuestDetail 预览页**（实测事件 1109 选极难后进预览页、
+     *   questId=770321001 这类 EX 档），不是"直接从事件页进 BATTLE、没有 questId"。
      */
     fun eventBattle(ctx: Context?, blockId: String, eventId: Int) {
         ctx ?: return
