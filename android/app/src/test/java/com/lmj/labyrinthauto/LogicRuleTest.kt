@@ -8,7 +8,7 @@ import org.junit.Test
 
 /**
  * 逻辑模式规则引擎单测（最小闭环，2026-11-18）。
- * 覆盖：比较符、事件原子（含角色差结果）、且/或、顺序敏感、撤退中断、token 钳制、编解码、脏数据。
+ * 覆盖：比较符、事件原子（含角色差结果）、且/或、顺序敏感、撤退/停止运行中断、token 钳制、编解码、脏数据。
  */
 class LogicRuleTest {
 
@@ -125,6 +125,36 @@ class LogicRuleTest {
     }
 
     @Test
+    fun `停止运行中断：命中后后面的规则不再跑，显示文字与编解码都保留`() {
+        val e = LogicRule.Engine(
+            listOf(
+                LogicRule.Rule(
+                    a = LogicRule.Atom.CompareAtom(LogicRule.Variable.Area, LogicRule.Op.GE, 1),
+                    act = LogicRule.Act.RunEnd,
+                ),
+                LogicRule.Rule(
+                    a = LogicRule.Atom.CompareAtom(LogicRule.Variable.Area, LogicRule.Op.GE, 1),
+                    act = LogicRule.Act.TokAct(0, LogicRule.TokOp.ADD, 5),
+                ),
+            ),
+        )
+        val fired = e.fire(LogicRule.Ctx(4, noEvents))
+        assertEquals(1, fired.size)
+        assertTrue(fired.last().act is LogicRule.Act.RunEnd)
+        assertEquals(0, e.token(0))               // 规则2 没跑
+        assertEquals("停止运行", LogicRule.actText(LogicRule.Act.RunEnd))
+
+        val back = LogicRule.decode(
+            LogicRule.encode(listOf(LogicRule.Rule(
+                a = LogicRule.Atom.CompareAtom(LogicRule.Variable.Area, LogicRule.Op.GE, 1),
+                act = LogicRule.Act.RunEnd,
+            ))),
+        )
+        assertEquals(1, back.size)
+        assertEquals(LogicRule.Act.RunEnd, back[0].act)
+    }
+
+    @Test
     fun `撤退中断：第一条撤退后，后面的规则不再跑`() {
         val e = LogicRule.Engine(
             listOf(
@@ -231,8 +261,13 @@ class LogicRuleTest {
                 act = LogicRule.Act.Retreat,
             ),
         )
-        assertTrue(text.contains("T1"))
+        assertEquals(
+            listOf("朋友", "硬币", "切噜", "美貌", "电池", "香水", "火鸟", "证据"),
+            (0 until LogicRule.TOKEN_COUNT).map { LogicRule.tokenName(it) },
+        )
+        assertTrue(text.contains("朋友"))
         assertTrue(text.contains("或"))
         assertTrue(text.contains("撤退"))
+        assertEquals("朋友 加 1", LogicRule.actText(LogicRule.Act.TokAct(0)))
     }
 }

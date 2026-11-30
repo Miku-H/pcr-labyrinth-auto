@@ -431,6 +431,13 @@ class AutoForegroundService : Service() {
                             }
                             if (!runOneMaze(input)) {
                                 ticker.cancel()
+                                // ★凹分「停止运行」（2026-11-30）：命中规则后不再操作、不撤退重跑，
+                                //   整轮按**正常结束**收尾（endedByStop 保持 false ⇒ 还原 EX 装备）。
+                                if (MazeLoop.runEndRequested) {
+                                    MazeLoop.runEndRequested = false
+                                    AppState.addLog("════ 凹分规则命中「停止运行」→ 结束本轮运行（不撤退、不开下一局）════")
+                                    break
+                                }
                                 // ★策略「撤退重跑」：本局作废（不算完成、不消耗计划次数）→ 撤销当前局后继续下一局
                                 if (MazeLoop.retreatRequested) {
                                     MazeLoop.retreatRequested = false

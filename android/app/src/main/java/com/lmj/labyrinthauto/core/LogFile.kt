@@ -187,7 +187,7 @@ object LogFile {
 
     /**
      * 一局结束：写尾行 → **改名并归档**到 `done/`（完整跑完）或 `abort/`（中途退出）。
-     * [tag] 只用 ASCII：`DONE` / `ABORT_STOP` / `ABORT_EXIT` / `ABORT_REPLACED` …
+     * [tag] 只用 ASCII：`DONE` / `ABORT_STOP` / `ABORT_EXIT` / `RULE_END`（凹分规则结束运行）…
      */
     fun endRun(done: Boolean, tag: String, reason: String) {
         if (!ready) return
@@ -561,6 +561,7 @@ object LogFile {
         "ABORT_RETREAT_OTHER" -> "按策略撤退（原因未知）"
         "ABORT_REPLACED" -> "被新一局替换"
         "ABORT_CRASH" -> "异常中断"
+        "RULE_END" -> "凹分规则命中，停止运行"
         else -> "中途退出（$tag）"
     }
 

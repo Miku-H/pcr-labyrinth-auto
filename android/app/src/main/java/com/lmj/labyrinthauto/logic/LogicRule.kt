@@ -14,13 +14,14 @@ import org.json.JSONObject
  * ```
  * 条件A [且/或 条件B]  →  动作
  * ```
- *  · 条件原子：① 遇到 [事件族]（且结果是 [结果]）；② 变量 [</>/=/<=/>=] 整数。
- *  · 变量：**8 个固定 token**（[TOKEN_COUNT]，暂显示 T1..T8，名字以后替换）+ 当前层数。
- *  · 动作：**撤退** / **改 token**（+= / -= / =，钳制 [TOKEN_MIN]..[TOKEN_MAX]）。
+ *  · 条件原子：① 遇到 [事件族]（且结果是 [结果]）；② 标记/层数 [</>/=/<=/>=] 整数。
+ *  · 标记：**8 个固定标记**（[TOKEN_COUNT]，显示名见 [TOKEN_NAMES]）+ 当前层数。
+ *  · 动作：**撤退** / **停止运行** / **修改标记**（加 / 减 / 设为，钳制 [TOKEN_MIN]..[TOKEN_MAX]）。
+ *    ★「停止运行」= 不再操作、直接结束整轮运行（不撤退重跑、不开下一局），与撤退并列。
  *
  * ★求值语义（用户确认）：
- *  1. 按顺序跑；改 token 后**后面的规则立刻看到新值**；
- *  2. 命中「撤退」⇒ 立刻停，**后面的规则不再跑**（本局要走人了）；
+ *  1. 按顺序跑；修改标记后**后面的规则立刻看到新值**；
+ *  2. 命中「撤退」或「停止运行」⇒ 立刻停，**后面的规则不再跑**（本局要走人 / 整轮收工）；
  *  3. token 每局重置为 0；每个节点只 fire 一次（去重用调用方的 nodeKey）。
  *
  * ★"事件"条件读的是**本节点收集到的 [EventFact]**：演出页只读 fact（见 MazeLoop.observeEventResult /
@@ -86,8 +87,12 @@ object LogicRule {
             cached?.firstOrNull { it.ids == ids }?.name ?: "EX敌人${ids.firstOrNull() ?: 0}"
     }
 
-    /** token 显示名集中在这里，用户给出正式名称后只改这一处 */
-    fun tokenName(i: Int): String = "T${i + 1}"
+    /**
+     * 8 个标记的显示名（2026-11-30 用户提供）。★只改显示：存档字段 `t0..t7`、下标和求值都不变。
+     */
+    private val TOKEN_NAMES = listOf("朋友", "硬币", "切噜", "美貌", "电池", "香水", "火鸟", "证据")
+
+    fun tokenName(i: Int): String = TOKEN_NAMES.getOrElse(i) { "T${i + 1}" }
 
     /** 比较符 */
     enum class Op(val key: String, val cn: String) {
@@ -117,7 +122,7 @@ object LogicRule {
         }
     }
 
-    /** 变量：8 个 token 之一 / 当前层数 */
+    /** 标记或层数：8 个标记之一 / 当前层数 */
     sealed class Variable {
         data class Tok(val i: Int) : Variable()
         data object Area : Variable()
@@ -158,6 +163,10 @@ object LogicRule {
     /** 动作 */
     sealed class Act {
         data object Retreat : Act()
+
+        /** ★凹分条件 2（2026-11-30 用户）：满足条件后不再操作，直接结束整轮运行（区别于撤退重跑）。 */
+        data object RunEnd : Act()
+
         data class TokAct(val i: Int, val op: TokOp = TokOp.ADD, val n: Int = 1) : Act() {
             fun desc(): String = "${LogicRule.tokenName(i)} ${op.cn} $n"
         }
@@ -199,8 +208,8 @@ object LogicRule {
         }
 
         /**
-         * 节点结束时统一触发一次：每条规则都判定，改 token 后继续跑（后续规则看到新值）；
-         * ★只有「撤退」才停，后面的规则不再跑。返回所有命中的规则（按规则顺序）。
+         * 节点结束时统一触发一次：每条规则都判定，修改标记后继续跑（后续规则看到新值）；
+         * ★「撤退」与「停止运行」都停，后面的规则不再跑。返回所有命中的规则（按规则顺序）。
          */
         fun fire(ctx: Ctx): List<Fired> {
             val out = mutableListOf<Fired>()
@@ -216,6 +225,10 @@ object LogicRule {
                     is Act.Retreat -> {
                         out += Fired(i, act, "规则 ${i + 1} 命中 → 撤退")
                         break   // ★撤退 ⇒ 停，后面不再跑
+                    }
+                    is Act.RunEnd -> {
+                        out += Fired(i, act, "规则 ${i + 1} 命中 → 停止运行")
+                        break   // ★停止运行 ⇒ 停，后面不再跑
                     }
                     is Act.TokAct -> {
                         applyTok(act)
@@ -298,6 +311,7 @@ object LogicRule {
 
     fun actText(a: Act): String = when (a) {
         is Act.Retreat -> "撤退"
+        is Act.RunEnd -> "停止运行"
         is Act.TokAct -> a.desc()
     }
 
@@ -314,7 +328,7 @@ object LogicRule {
      * 形如 `[{"a":{…},"l":"and","b":{…},"x":{…}},…]`。字段名压到最短。
      *  · 原子 `t`：`e`=事件（"e" 事件id数组 / "r" 结果id）；`c`=比较（"v" 变量 / "o" 比较符 / "n" 值）
      *  · 变量 "v"：`t0`..`t7` = token 下标，`a` = 层数
-     *  · 动作 "x"：`{"t":"ret"}` 撤退 / `{"t":"tk","i":0,"p":"add","n":1}` 改 token
+     *  · 动作 "x"：`{"t":"ret"}` 撤退 / `{"t":"end"}` 停止运行 / `{"t":"tk","i":0,"p":"add","n":1}` 修改标记
      */
     fun encode(rules: List<Rule>): String {
         val arr = JSONArray()
@@ -398,6 +412,7 @@ object LogicRule {
 
     private fun encodeAct(a: Act): JSONObject = when (a) {
         is Act.Retreat -> JSONObject().put("t", "ret")
+        is Act.RunEnd -> JSONObject().put("t", "end")
         is Act.TokAct -> JSONObject().put("t", "tk").put("i", a.i).put("p", a.op.key).put("n", a.n)
     }
 
@@ -405,6 +420,7 @@ object LogicRule {
         if (o == null) return null
         return when (o.optString("t")) {
             "ret" -> Act.Retreat
+            "end" -> Act.RunEnd
             "tk" -> {
                 val i = o.optInt("i", -1)
                 if (i !in 0 until LogicRule.TOKEN_COUNT) null

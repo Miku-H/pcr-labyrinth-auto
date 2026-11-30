@@ -1507,8 +1507,8 @@ private fun ConditionRow(
 
 // ────────────────────────── 条件 2 · 逻辑模式编辑器（2026-11-18）──────────────────────────
 // 一座小型规则引擎的 UI：每条规则 =「如果 条件A（且/或 条件B）→ 动作」。
-// 条件原子 = 遇到事件（族 + 可选结果） / 变量(T1..T8、当前层数) [比较] 整数；
-// 动作 = 撤退 / token 加、减、设为。规则只在**节点结束时按顺序触发**（见 [LogicRule]）。
+// 条件原子 = 遇到事件（族 + 可选结果） / 标记(朋友..证据、当前层数) [比较] 整数；
+// 动作 = 撤退 / 停止运行 / 修改标记（加、减、设为）。规则只在**节点结束时按顺序触发**（见 [LogicRule]）。
 
 /**
  * 公会运行次数输入框（小号数字）。
@@ -1561,7 +1561,7 @@ private fun LogicRuleEditor(
     }
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
-            "规则按顺序执行：改 token 后后面的规则立刻看到新值；遇到「撤退」即停止。" +
+            "规则按顺序执行：修改标记后后面的规则立刻看到新值；遇到「撤退」或「停止运行」即停止。" +
                 "每个节点只判定一次：EX 战斗在预览页判（含事件里的 EX），其余在回地图时判。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1671,13 +1671,28 @@ private fun LogicRuleRow(
         Spacer(Modifier.width(4.dp))
         Text("→", style = MaterialTheme.typography.bodySmall)
         Spacer(Modifier.width(4.dp))
+        val actKind = when (rule.act) {
+            is LogicRule.Act.Retreat -> LogicActKind.RETREAT
+            is LogicRule.Act.RunEnd -> LogicActKind.RUN_END
+            is LogicRule.Act.TokAct -> LogicActKind.TOK
+        }
         tinyEnumDropdown(
-            items = listOf(true, false),
-            selected = rule.act is LogicRule.Act.Retreat,
-            label = { if (it) "撤退" else "改 token" },
-            onPick = { retreat ->
-                onEdit(rule.copy(act = if (retreat) LogicRule.Act.Retreat
-                    else LogicRule.Act.TokAct(0, LogicRule.TokOp.ADD, 1)))
+            items = LogicActKind.entries,
+            selected = actKind,
+            label = { kind ->
+                when (kind) {
+                    LogicActKind.RETREAT -> "撤退"
+                    LogicActKind.RUN_END -> "停止运行"
+                    LogicActKind.TOK -> "修改标记"
+                }
+            },
+            onPick = { kind ->
+                onEdit(rule.copy(act = when (kind) {
+                    LogicActKind.RETREAT -> LogicRule.Act.Retreat
+                    LogicActKind.RUN_END -> LogicRule.Act.RunEnd
+                    LogicActKind.TOK -> (rule.act as? LogicRule.Act.TokAct)
+                        ?: LogicRule.Act.TokAct(0, LogicRule.TokOp.ADD, 1)
+                }))
             },
         )
         val tok = rule.act as? LogicRule.Act.TokAct
@@ -1705,10 +1720,13 @@ private fun LogicRuleRow(
     }
 }
 
+/** 逻辑规则动作下拉：撤退 / 停止运行 / 修改标记 */
+private enum class LogicActKind { RETREAT, RUN_END, TOK }
+
 /** 条件原子第一层的类型下拉 */
 private enum class LogicAtomKind { EVENT, AREA, TOK, EX }
 
-/** 一个条件原子：类型下拉（遇到事件 / 当前层数 / 变量 / 遇到EX敌人）+ 对应控件 */
+/** 一个条件原子：类型下拉（遇到事件 / 当前层数 / 标记 / 遇到EX敌人）+ 对应控件 */
 @Composable
 private fun LogicAtomRow(
     atom: LogicRule.Atom,
@@ -1734,7 +1752,7 @@ private fun LogicAtomRow(
                 when (k) {
                     LogicAtomKind.EVENT -> "遇到事件"
                     LogicAtomKind.AREA -> "当前层数"
-                    LogicAtomKind.TOK -> "变量"
+                    LogicAtomKind.TOK -> "标记"
                     LogicAtomKind.EX -> "遇到EX敌人"
                 }
             },
@@ -1783,7 +1801,7 @@ private fun LogicAtomRow(
                 }
             }
             is LogicRule.Atom.CompareAtom -> {
-                // 第一层已选「变量」时才出 T1..T8；「当前层数」没有这一步
+                // 第一层已选「标记」时才出 8 个标记名；「当前层数」没有这一步
                 if (atom.v is LogicRule.Variable.Tok) {
                     tinyEnumDropdown(
                         items = (0 until LogicRule.TOKEN_COUNT).toList(),

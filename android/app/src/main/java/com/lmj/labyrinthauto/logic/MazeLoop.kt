@@ -324,6 +324,7 @@ object MazeLoop {
         lastRewards = emptyList()
         failStrategy = RerollSettings.loadFailStrategy(ctx.applicationContext)
         retreatRequested = false
+        runEndRequested = false              // ★凹分「停止运行」：本局信号从头记（服务层在 run 返回后读）
         manualTeamNodes.clear()
         manualSaid.clear()
         try {
@@ -337,6 +338,7 @@ object MazeLoop {
                 // ★带上具体策略（2026-11-02 用户："日志里面的失败，按策略撤退能不能简单写一下是什么策略"）：
                 //   归档名变成 ABORT_RETREAT_SCORE / _NOPLAN / _FAIL3，日志页直接显示原因
                 retreatRequested -> "ABORT_RETREAT_" + (MazeRetreat.lastReason?.tag ?: "OTHER")
+                runEndRequested -> "RULE_END"
                 stopRequested -> "ABORT_STOP"
                 else -> "ABORT_EXIT"
             }
@@ -348,6 +350,7 @@ object MazeLoop {
                     runFinished -> "已过结算页、本局完整跑完"
                     retreatRequested -> "按策略「撤退重跑」：" +
                         (MazeRetreat.lastReason?.cn ?: "未知原因") + " → 本局作废，继续下一局"
+                    runEndRequested -> "凹分规则命中「停止运行」→ 结束整轮运行（不撤退重跑）"
                     stopRequested -> "handler 判定异常/卡死 → 收工"
                     else -> "未到结算页就退出（取消/掉线/异常）"
                 },
@@ -356,7 +359,7 @@ object MazeLoop {
         // ★一局收尾：正常结束才清掉"层数/状态"（"第几局"由连跑循环管，别在这儿动）。
         //   ★2026-11-14（用户）：停手（打不过 / 判不出 / 需要人接手）时**保留**第 3 格并换醒目配色，
         //   否则界面上什么都看不到，用户不知道已经停了。下次 setFloor/setState 自动恢复普通样式。
-        if (stopRequested) {
+        if (stopRequested && !runEndRequested) {
             OverlayStatus.setState("已停手：${stopReason ?: "需要手动处理"}", attention = true)
         } else {
             OverlayStatus.setState(null)
@@ -1357,12 +1360,18 @@ object MazeLoop {
                     if (evSnapId != null && !st.optBoolean("inBattle", false)) settleEventDiff(null, "回地图")
                     // ★逻辑模式（2026-11-18）：节点结束时统一 fire 一次（在此之后才考虑撤退/移动）
                     logicRuleFire(st)
+                    // ★凹分「停止运行」：命中即不再操作（不撤退、不移动），立刻退出迷宫流程
+                    if (runEndRequested) return
                     // ★条件 2：事件里命中断言 ⇒ 等这一刻（事件处理完、正准备前往下一节点，地图上有「撤退」按钮）再撤
                     if (pendingEventRetreat != null && doPendingEventRetreat(input)) return
                     acted = handleMove(input, st, screenW, screenH)   // PC 6373~6458
                 }
             }
             if (acted) idle = 0 else idle++
+            if (runEndRequested) {
+                AppState.addLog("[✓] 凹分规则命中「停止运行」→ 退出迷宫流程")
+                return
+            }
             if (stopRequested) {
                 AppState.addLog("[✗] 状态机判定无法推进 → 收工")
                 return
@@ -2063,6 +2072,14 @@ object MazeLoop {
     private var dlgOpenMiss: String? = null
     @Volatile
     var retreatRequested = false
+
+    /**
+     * ★凹分逻辑模式「停止运行」（2026-11-30 用户）：命中规则后**不再操作、直接退出迷宫流程**。
+     *  与 [retreatRequested] 互斥：不撤退重跑、不消耗计划次数、不开下一局；服务层读到此标志
+     *  就把整轮按正常结束收尾。每局开始清零（[run]），服务层处理后也清零。
+     */
+    @Volatile
+    var runEndRequested = false
 
     /** ★凹分模式：本局是否已经查过一次（每局只查一次，避免重复读数量/重复撤退） */
     private var scoreChaseChecked = false
@@ -3308,7 +3325,7 @@ object MazeLoop {
      *
      * ★★cs128 续局（2026-11-21 用户报障）：**每次节点 fire 后把 token + firedNode 按 enterId 落盘**
      * （[LogicTokenStore]）；重启 App 续接同一局时第一次 fire 前按 enterId 读回，token 接着算
-     * （T1=2 → 下个节点 3，不再从 1 开始）、同一节点也不重复 fire。新局 enterId 不同 ⇒ 从 0。
+     * （朋友=2 → 下个节点 3，不再从 1 开始）、同一节点也不重复 fire。新局 enterId 不同 ⇒ 从 0。
      */
     private fun logicRuleFire(st: org.json.JSONObject) {
         if (pendingEventRetreat != null) return
@@ -3340,8 +3357,19 @@ object MazeLoop {
             "凹分条件 2（逻辑）节点${blockId} 层数$area：" +
                 fired.joinToString("；") { it.log } + "｜${logicEngine.tokensState()}",
         )
-        // ★撤退也走同一条"等回地图再撤"的兑现链（此时已在回地图，下一轮 doPendingEventRetreat 兑现）
-        if (last.act is LogicRule.Act.Retreat) pendingEventRetreat = "逻辑模式：${last.log}"
+        when (last.act) {
+            is LogicRule.Act.Retreat ->
+                // ★撤退也走同一条"等回地图再撤"的兑现链（此时已在回地图，下一轮 doPendingEventRetreat 兑现）
+                pendingEventRetreat = "逻辑模式：${last.log}"
+            is LogicRule.Act.RunEnd -> requestRunEnd("逻辑模式：${last.log}（节点${blockId} 层数$area）")
+            else -> Unit
+        }
+    }
+
+    /** 凹分逻辑模式命中「停止运行」：只置信号 + 留痕；退出由主循环 / EX 预览页调用方立即执行。 */
+    private fun requestRunEnd(detail: String) {
+        AppState.addLog("凹分条件 2（逻辑）：$detail → 停止运行（不撤退、不开下一局）")
+        runEndRequested = true
     }
 
     /**
@@ -3447,10 +3475,11 @@ object MazeLoop {
     /**
      * ★凹分条件 2 逻辑模式·**EX 敌人预览页时点**（2026-11-29 用户）：与"回地图"同级的**完整判定**——
      * 读到 questId 命中 EX 档时，用主引擎跑**全部规则**、token 真写回；命中「撤退」⇒ 当场按
-     * 「失败 3 次」同款方式撤退（[MazeRetreat.request]，本局作废不消耗次数）。
+     * 「失败 3 次」同款方式撤退（[MazeRetreat.request]，本局作废不消耗次数）；命中「停止运行」
+     * ⇒ 置 [runEndRequested]，不撤退、不开战，整轮按正常结束收尾。
      * 因为与回地图共用 [logicFiredNode] 去重，事件里的 EX 战斗在预览页判完后，本次事件后不再判。
      *
-     * @return true = 已触发撤退，调用方（[handleQuestDetail]）应立即 return 不再点「挑战」
+     * @return true = 已触发撤退或停止运行，调用方（[handleQuestDetail]）应立即 return 不再点「挑战」
      */
     private suspend fun logicExPreviewCheck(input: InputBackend, st: JSONObject): Boolean {
         if (pendingEventRetreat != null || retreatRequested) return false
@@ -3485,7 +3514,11 @@ object MazeLoop {
                 fired.joinToString("；") { it.log } + "｜${logicEngine.tokensState()}",
         )
         val last = fired.last()
-        if (last.act !is LogicRule.Act.Retreat) return false   // 只改 token：继续开战，token 已落盘
+        if (last.act is LogicRule.Act.RunEnd) {
+            requestRunEnd("逻辑模式·EX预览：${last.log}（$where）")
+            return true
+        }
+        if (last.act !is LogicRule.Act.Retreat) return false   // 只修改标记：继续开战，标记已落盘
         val detail = "逻辑模式·EX预览：${last.log}（$where）"
         AppState.addLog("凹分条件 2（逻辑·EX预览）：$detail → 撤退")
         MazeRetreat.request(input, ctx, MazeRetreat.Reason.EX_RULE, detail)
@@ -8123,7 +8156,7 @@ object MazeLoop {
             //   一边去算队伍" —— 点挑战**之前**就把目标队伍算好，
             //   与「点挑战 → 等过场动画 → 读编组页」并行（后台只做纯计算，不占 agent 的 RPC 通道）。
             //   ⇒ 进编组页后 [handlePartyEdit] 直接命中缓存，省掉整整一次算法（~1 秒）。
-            // ★凹分逻辑·EX 预览页判定：命中「撤退」⇒ 当场按失败3次方式撤，不再开战
+            // ★凹分逻辑·EX 预览页判定：命中「撤退」⇒ 当场按失败3次方式撤；命中「停止运行」⇒ 整轮收工
             //   放在预计算之前，命中就直接返回（连队伍都不用算）
             val exRetreat = runCatching {
                 fillIds(st)                                 // 补 questId（预览页读 EX 档要用）
