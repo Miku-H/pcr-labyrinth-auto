@@ -141,12 +141,18 @@ object InGameRestart {
         return true
     }
 
+    /**
+     * 轮询间隔（2026-12-02：300 → 150ms）。`viewId` / `uiSig` 都是几十 ms 的便宜读，
+     * 且只在"等一个必然发生的页面变化"期间轮询 ⇒ 粒度细一点，把每一步固定多等的半拍省掉。
+     */
+    private const val POLL_MS = 150L
+
     /** 等 viewId 落进 [wants] 里任意一个。 */
     private suspend fun waitViewIn(wants: Set<Int>, timeoutMs: Long): Boolean {
         val t0 = android.os.SystemClock.elapsedRealtime()
         while (android.os.SystemClock.elapsedRealtime() - t0 < timeoutMs) {
             if (AgentApi.viewId() in wants) return true
-            delay(300)
+            delay(POLL_MS)
         }
         return false
     }
@@ -157,7 +163,7 @@ object InGameRestart {
         while (android.os.SystemClock.elapsedRealtime() - t0 < timeoutMs) {
             val sig = AgentApi.uiSig()
             if (sig != null && sig.optString("top").removeSuffix("(Clone)") == name) return true
-            delay(300)
+            delay(POLL_MS)
         }
         return false
     }
@@ -205,7 +211,7 @@ object InGameRestart {
             val retryable = err.contains("没找到匹配节点") || err.contains("未激活") || err.contains("不在屏内")
             if (!retryable) return last
             if (android.os.SystemClock.elapsedRealtime() - t0 >= totalMs) return last
-            delay(400)
+            delay(POLL_MS)
         }
     }
 
@@ -236,16 +242,31 @@ object InGameRestart {
      * @return true = 已回 259（页面已收敛，可继续游戏内重启链/等 reroll）；false = 调用方回退杀进程路径
      */
     suspend fun backToTopFromMaze(): Boolean {
+        val t0 = android.os.SystemClock.elapsedRealtime()   // ★计时：进链 → 回 259（日志对账"点之前那段间隔"）
+        var said = false
         repeat(CONVERGE_ROUNDS) { round ->
             val vid = AgentApi.viewId()
             if (vid == 259) {
-                AppState.addLog("撤退（游戏内）：已回黎明界 top（进程没动${if (round == 0) "" else "，收敛 $round 步"}）")
+                val ms = android.os.SystemClock.elapsedRealtime() - t0
+                AppState.addLog(
+                    "撤退（游戏内）：已回黎明界 top（进程没动${if (round == 0) "" else "，收敛 $round 步"}，本次 ${ms}ms）",
+                )
                 return true
             }
             val top = AgentApi.uiSig()?.optString("top").orEmpty().removeSuffix("(Clone)")
+            if (!said) {
+                said = true
+                AppState.addLog("撤退（游戏内）：开始收敛（现场=${Navigator.viewLabel(vid)} top=${top.ifEmpty { "无" }}）")
+            }
+            // ★2026-12-02（用户："命中后是不是等了一段才撤"）：这里的固定等待只留给
+            //   **动作本身没校验目标页**的分支（编组页取消 → 落预览页、迷宫子菜单返回键 → 上层页）。
+            //   失败页链 / HUD 撤退链在函数内部已经 `waitViewIn(259)` 成功才返回 true ⇒ 它们不需要再等，
+            //   下一轮直接读现场即收敛（原先固定 delay(800)，实测命中→回 259 的 4.4~4.8s 里白花 0.8s）。
+            var settleMs = 800L
             when {
                 top.startsWith("DialogQuestFailed") -> {
                     if (!retreatFromFailPageDirect()) return false
+                    settleMs = 0L
                 }
                 top.startsWith("DialogCommonPartyEdit") -> {
                     val r = AgentApi.labPartyBtn("cancel")
@@ -256,6 +277,7 @@ object InGameRestart {
                 }
                 top.startsWith("DialogQuestDetail") -> {
                     if (!retreatViaHud()) return false
+                    settleMs = 0L
                 }
                 top.startsWith("DialogCommon") -> {
                     AppState.addLog("撤退（游戏内）：顶层是未识别的通用弹窗（$top）→ 不猜，回退")
@@ -264,6 +286,7 @@ object InGameRestart {
                 vid == 264 -> {
                     // 裸地图：HUD 撤退（与预览页同一条链、同一个按钮，真撤退）
                     if (!retreatViaHud()) return false
+                    settleMs = 0L
                 }
                 vid in 260..265 -> {
                     val r = pressStep("^btn_back$")
@@ -277,7 +300,8 @@ object InGameRestart {
                     return false
                 }
             }
-            delay(800)      // 每收敛一层给转场一点时间，下一轮重新读现场
+            // 已确认到 259 的分支：下一轮开头读一次现场（≈30ms）就收敛；其余给转场留时间
+            if (settleMs > 0) delay(settleMs)
         }
         AppState.addLog("撤退（游戏内）：$CONVERGE_ROUNDS 轮没收敛到 259（现在 ${Navigator.viewLabel(AgentApi.viewId())}）→ 回退")
         return false
@@ -290,20 +314,55 @@ object InGameRestart {
      * 预览页与裸地图共用这条链（按钮是地图 HUD 自己的部件，现场一致，无需区分）。
      */
     private suspend fun retreatViaHud(): Boolean {
-        val r = pressStepWait("^LabyrinthRetireButton$")
-        if (r?.optBoolean("ok") != true) {
-            AppState.addLog("撤退（游戏内）：HUD「撤退」直调没成（${r?.optString("err") ?: "无响应"}）→ 回退")
-            return false
+        val p0 = android.os.SystemClock.elapsedRealtime()
+        // ★★2026-12-02 定案（用户："点撤退之前还有间隔"；实测 2270/2277/2288ms，三次几乎一样）：
+        //   按名字直调 `LabyrinthRetireButton` 时没传根 ⇒ agent 走 `_walkNodes()` 整树遍历
+        //   （600+ 节点 ≈2.2s/次，只有 1.5s 缓存，所以第一下最贵）。
+        //   ① 轻读取（cs146，零遍历）：`ViewLabyrinthMap` 的 `PartsLabyrinthMapInformation.onClickRetireButton()`
+        //      —— 按钮 onClick 挂的就是这个方法，`GetComponentInChildren` 几 ms 拿到实例。
+        //   ② 轻读失败（换了页面结构/没有 HUD 组件）才退回按名字直调：先 root="view" 只遍历当前视图，
+        //      再退整树兜底 —— 慢路径只在这种异常情况付。
+        val direct = runCatching { AgentApi.labMapRetireBtn(2_000L) }.getOrNull()
+        val directMs = android.os.SystemClock.elapsedRealtime() - p0
+        var r: JSONObject? = direct
+        if (direct?.optBoolean("ok") == true) {
+            AppState.addLog("撤退（游戏内）：HUD「撤退」直调（轻读 onClickRetireButton，${directMs}ms）")
+        } else {
+            val why = direct?.optString("err").orEmpty().ifEmpty { "无响应" }
+            AppState.addLog("撤退（游戏内）：轻读取没成（$why）→ 退回按名字直调")
+            var viaRoot = "view"
+            r = pressStepWait("^LabyrinthRetireButton$", "view", totalMs = 600L)
+            val viewMs = android.os.SystemClock.elapsedRealtime() - p0
+            if (r?.optBoolean("ok") != true) {
+                viaRoot = "整树"
+                r = pressStepWait("^LabyrinthRetireButton$", null, totalMs = 2_500L)
+            }
+            val pressMs = android.os.SystemClock.elapsedRealtime() - p0
+            if (r?.optBoolean("ok") != true) {
+                AppState.addLog("撤退（游戏内）：HUD「撤退」直调没成（${r?.optString("err") ?: "无响应"}）→ 回退")
+                return false
+            }
+            AppState.addLog(
+                if (viaRoot == "view") "撤退（游戏内）：HUD「撤退」已点（根=view，${pressMs}ms）"
+                else "撤退（游戏内）：HUD「撤退」已点（视图内没找到 → 整树兜底，${viewMs}ms→${pressMs}ms）",
+            )
         }
+        val d0 = android.os.SystemClock.elapsedRealtime()
         if (!waitTopDialog("DialogCommonSmall", STEP_WAIT_MS)) {
             AppState.addLog("撤退（游戏内）：点了 HUD「撤退」但确认窗没弹出来 → 回退")
             return false
+        }
+        val dlgMs = android.os.SystemClock.elapsedRealtime() - d0
+        if (dlgMs >= 600) {
+            AppState.addLog("撤退（游戏内）：撤退确认窗弹出用了 ${dlgMs}ms")
         }
         val c = pressStepWait("^TwoButtonRight$", "dialog")
         if (c?.optBoolean("ok") != true) {
             AppState.addLog("撤退（游戏内）：撤退确认直调没成（${c?.optString("err") ?: "无响应"}）→ 回退")
             return false
         }
+        // ★这条与「已回 259」的时间差 = 纯游戏转场（不是我们的等待）
+        AppState.addLog("撤退（游戏内）：确认已点，等转场回 259")
         if (!waitViewIn(setOf(259), TOP_WAIT_MS)) {
             AppState.addLog("撤退（游戏内）：HUD 撤退后 ${TOP_WAIT_MS / 1000}s 没回 259（现在 ${Navigator.viewLabel(AgentApi.viewId())}）→ 回退")
             return false
@@ -343,7 +402,7 @@ object InGameRestart {
                 pressStepWait("^TwoButtonRight$", "dialog")
                 confirmed = true
             }
-            delay(300)
+            delay(POLL_MS)
         }
         if (!waitViewIn(setOf(259), TOP_WAIT_MS)) {
             AppState.addLog("撤退（游戏内）：失败页撤退后 ${TOP_WAIT_MS / 1000}s 没回 259（现在 ${Navigator.viewLabel(AgentApi.viewId())}）→ 回退")

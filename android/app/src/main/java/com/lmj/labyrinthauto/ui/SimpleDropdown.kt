@@ -53,8 +53,8 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 
-/** 一个下拉项：主标题 +（可空）副标题（副标题用于把"这条结果到底是什么"写清楚） */
-data class DropItem(val title: String, val sub: String = "")
+/** 一个下拉项：主标题 +（可空）副标题 +（可空）前面的颜色小方块 */
+data class DropItem(val title: String, val sub: String = "", val color: Int? = null)
 
 /**
  * 紧凑下拉框（单选）。
@@ -149,8 +149,8 @@ internal fun DropdownPopup(
         }
         w
     }
-    // 左右 padding(14+10) + 选中勾(16) + 勾前间距(8) ≈ 48dp
-    val menuW = with(density) { longestPx.toDp() + 48.dp }.coerceIn(minMenuW, maxMenuW)
+    // 左右 padding(14+10) + 选中勾(16) + 勾前间距(8) +（有颜色的条目）色块 16 ≈ 64dp
+    val menuW = with(density) { longestPx.toDp() + 64.dp }.coerceIn(minMenuW, maxMenuW)
     // 菜单高度：尽量把全部选项排完，再看上下哪边宽；再夹一层屏高保险
     val availBelow = screenH - with(density) { anchor.bottom.toDp() } - pad
     val availAbove = with(density) { anchor.top.toDp() } - pad - topSafe
@@ -231,6 +231,7 @@ internal fun DropdownPopup(
                                 .padding(start = 14.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
+                            if (it.color != null) RelicColorChip(it.color, size = 12.dp)
                             Column {
                                 Text(
                                     it.title,

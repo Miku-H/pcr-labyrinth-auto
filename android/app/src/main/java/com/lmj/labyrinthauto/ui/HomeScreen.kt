@@ -1093,7 +1093,10 @@ private fun StrategyTab() {
                 PickSettingsCard(context)
             }
         }
-        item { StrategyCard("遗物选择", implemented = false) }
+        // ★「遗物选择」（2026-12-01 用户）：条件选择 + 固有顺序的多级表，点开才展开（内容长）
+        item {
+            RelicRuleCard(context)
+        }
         // ★「商店购买」卡（2026-11-03 用户）：买什么、买几件、刷不刷全部由内置换算法算，
         //   **没有任何可调项** —— 所以这里既不摆开关也不摆下拉框，展开只有一段说明 + 算法文档链接。
         //   卡片保持可展开/收起（而不是像以前那样标"未开放"）：它不是没做，是做了但不需要人来调。
@@ -2329,10 +2332,12 @@ private const val SHOP_ALGO_URL =
     "https://gitee.com/nioehwrs/labyrinth-auto-release/blob/master/shop-purchase-algorithm.md"
 
 @Composable
-private fun StrategyCard(
+internal fun StrategyCard(
     title: String,
     defaultOpen: Boolean = false,
     implemented: Boolean = true,
+    /** 标题行右侧的小按钮（如遗物卡的「还原初始」）；点它不会连带展开/收起卡片 */
+    trailing: @Composable () -> Unit = {},
     content: @Composable () -> Unit = {},
 ) {
     var open by remember { mutableStateOf(defaultOpen) }
@@ -2352,6 +2357,7 @@ private fun StrategyCard(
                     Modifier.weight(1f),
                 )
                 if (implemented) {
+                    trailing()
                     Text(if (open) "收起" else "展开")
                 }
             }

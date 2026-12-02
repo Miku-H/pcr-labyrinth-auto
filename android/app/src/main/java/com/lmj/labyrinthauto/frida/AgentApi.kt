@@ -468,6 +468,14 @@ object AgentApi {
     suspend fun labPartyBtn(which: String, timeoutMs: Long = 4_000L): JSONObject? =
         pressTwoPhase("labPartyBtn", listOf(which), timeoutMs)
 
+    /**
+     * ★地图 HUD「撤退」**轻读取直调**（cs146）：`ViewLabyrinthMap` 的
+     * `PartsLabyrinthMapInformation.onClickRetireButton()`，零遍历（几 ms）。
+     * 失败（不在迷宫地图/组件或方法找不到）⇒ `ok=false`，调用方退回按名字直调。
+     */
+    suspend fun labMapRetireBtn(timeoutMs: Long = 2_000L): JSONObject? =
+        pressTwoPhase("labMapRetireBtn", emptyList(), timeoutMs)
+
     /** ★结算页按钮直调（失败=重新挑战 / 胜利=下一步 / BOSS·EX 双态）。 */
     suspend fun battleResultPress(timeoutMs: Long = 4_000L): JSONObject? =
         pressTwoPhase("battleResultPress", emptyList(), timeoutMs)

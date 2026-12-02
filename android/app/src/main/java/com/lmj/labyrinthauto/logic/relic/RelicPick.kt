@@ -23,7 +23,19 @@ import org.json.JSONObject
  *
  * 规则细节（为什么这么排）见 PC 版 `pick_policy.md` 第六章。
  */
-class RelicPick(private val tables: RelicTables) {
+class RelicPick(
+    private val tables: RelicTables,
+    /**
+     * 遗物顺序规则（2026-12-01 的「多级表」，见 [RelicRules]）。
+     *
+     * `null` = 用下面这套**写死的旧规则**（[rankSameStar] 等）—— 那是 PC 版对拍的基线，
+     * 也是新引擎 [RelicOrder] 的对拍基准，**不要删**。
+     */
+    rules: RelicRules? = null,
+) {
+
+    /** 非 null ⇒ 排序走多级表引擎；null ⇒ 走旧写死规则 */
+    private val order: RelicOrder? = rules?.let { RelicOrder(it) }
 
     companion object {
         /** PC 版 `MARK_NAMES`(349)：大类 id → 中文名 */
@@ -56,6 +68,12 @@ class RelicPick(private val tables: RelicTables) {
         val star: Map<String, Int>,
         val area: Int?,
         val special: Boolean,
+        /** 本局的 Boss unitId（3 区 / 5 区，能从刷开局带过来；后面遇到别的区再补） */
+        val bosses: Set<Int> = emptySet(),
+        /** `色*10+系列` → 持有总星数（条件「总星数」「总数值」用） */
+        val familyStars: Map<Int, Int> = emptyMap(),
+        /** `色*10+系列` → 持有件数（条件「总件数」用） */
+        val familyCount: Map<Int, Int> = emptyMap(),
     ) {
         companion object {
             /** PC 版兼容的旧口径：context 直接给个整数 own_dot（`pick_card(cards, ctx=0)` 的默认） */
@@ -119,19 +137,51 @@ class RelicPick(private val tables: RelicTables) {
     }
 
     /**
+     * 按系列统计持有（同一件只算一次）：返回 (总星数, 件数)，键 = `色*10+系列`。
+     * 给条件「总件数 / 总星数 / 总数值」用；特殊件（id 解析不出格子的）不计。
+     */
+    fun ownFamilyStats(own: JSONObject?): Pair<Map<Int, Int>, Map<Int, Int>> {
+        val stars = HashMap<Int, Int>()
+        val count = HashMap<Int, Int>()
+        val arr = own?.optJSONArray("relics") ?: return stars to count
+        val seen = HashSet<String>()
+        for (i in 0 until arr.length()) {
+            val rid = arr.optJSONObject(i)?.opt("relicId") ?: continue
+            if (!seen.add(rid.toString())) continue
+            val cell = RelicOrder.parseCell(rid) ?: continue
+            val k = cell.color * 10 + cell.family
+            stars[k] = (stars[k] ?: 0) + cell.star
+            count[k] = (count[k] ?: 0) + 1
+        }
+        return stars to count
+    }
+
+    /**
      * PC 版 `relic_ctx`(3927)：遗物决策上下文（每组候选算一次）。
      *
      * @param area 当前区（PC 版从 `st["area"]` 取）
      * @param boss3UnitId 本局 **3 区 Boss** 的 unitId（PC 版从 `labyrinth_state.json` 取）
+     * @param boss5UnitId 本局 **5 区 Boss** 的 unitId（同上；「本局boss包含」要能认它）
      */
-    fun relicCtx(own: JSONObject?, area: Int?, boss3UnitId: Int?): Ctx = Ctx(
-        ownDot = countDotRelics(own),
-        nRelics = own?.optJSONArray("relics")?.length() ?: 0,
-        star = ownRelicStars(own),
-        area = area,
-        // ★特殊条件：当前区 ≤ 3 **且** 本局 3 区 Boss＝毒液沙罗曼蛇（用户 2026-10-13）
-        special = area != null && area <= 3 && boss3UnitId == BOSS_VENOM_SALAMANDER,
-    )
+    fun relicCtx(
+        own: JSONObject?,
+        area: Int?,
+        boss3UnitId: Int?,
+        boss5UnitId: Int? = null,
+    ): Ctx {
+        val (famStars, famCount) = ownFamilyStats(own)
+        return Ctx(
+            ownDot = countDotRelics(own),
+            nRelics = own?.optJSONArray("relics")?.length() ?: 0,
+            star = ownRelicStars(own),
+            area = area,
+            // ★特殊条件：当前区 ≤ 3 **且** 本局 3 区 Boss＝毒液沙罗曼蛇（用户 2026-10-13）
+            special = area != null && area <= 3 && boss3UnitId == BOSS_VENOM_SALAMANDER,
+            bosses = setOfNotNull(boss3UnitId, boss5UnitId),
+            familyStars = famStars,
+            familyCount = famCount,
+        )
+    }
 
     // ────────────────────────── 排序 / 理由 ──────────────────────────
 
@@ -194,6 +244,17 @@ class RelicPick(private val tables: RelicTables) {
         return (if (mk != null && mk in MARK_ORDER) MARK_ORDER.indexOf(mk).toDouble() else 99.0) to sub
     }
 
+    /**
+     * 日志里那对 `(series_rank, sub_rank)`：有新引擎就用引擎的 `(band, 区内次序)`，
+     * 否则用旧规则 —— 两者只在"同星同色并列"上不同（见 [RelicRules.DEFAULT] 的 ★），
+     * 所以日志不会出现"决策用新表、理由写旧数"的错位。
+     */
+    private fun rankForLog(rid: Any?, info: JSONObject?, ctx: Ctx): Pair<Double, Int> {
+        val o = order ?: return rankSameStar(info, rid, ctx)
+        val r = o.rankOf(rid, ctx)
+        return r.band.toDouble() to r.pos.toInt()
+    }
+
     /** PC 版 `relic_pick_note`(4017)：选中遗物的一句话理由（打日志用） */
     fun relicPickNote(c: JSONObject, ctx: Ctx): String {
         val star = ctx.star
@@ -240,7 +301,7 @@ class RelicPick(private val tables: RelicTables) {
         for ((n, c) in cards.withIndex()) {
             val rid = c.opt("rewardId")
             val v = tables.rk(rid) ?: JSONObject()
-            val (ser, sub) = rankSameStar(v, rid, ctx)
+            val (ser, sub) = rankForLog(rid, v, ctx)
             out.add(
                 JSONObject()
                     .put("card", n + 1)
@@ -256,6 +317,72 @@ class RelicPick(private val tables: RelicTables) {
             )
         }
         return out
+    }
+
+    // ────────────── 运行日志：可对账的档位说明（2026-12-02 用户要多跑几轮验证）──────────────
+
+    /**
+     * 日志用卡名：`2★削弱·降攻(22004)`；特殊件（id 拆不出格子）退回遗物表里的名字。
+     * ★用的是设置页同一套颜色/系列称呼（[RelicNames]），日志里看到的和表里写的对得上。
+     */
+    fun cardLabel(c: JSONObject): String {
+        val rid = c.opt("rewardId")
+        val v = tables.rk(rid) ?: return "${rid ?: "?"}"
+        val cell = RelicOrder.parseCell(rid)
+        val star = cell?.star ?: v.optInt("rarity")
+        val name = if (cell != null) {
+            "${RelicNames.color(cell.color)}·${RelicNames.family(cell.color, cell.family)}"
+        } else {
+            v.optString("name").ifBlank { "特殊遗物" }
+        }
+        return "${if (star > 0) "${star}★" else ""}$name($rid)"
+    }
+
+    /**
+     * 日志用档位：`穿透#1` / `高#2` / `条件·星#3` / `星表#12` / `低#4` / `表外`。
+     * ★序号与设置页显示的行号一致（都从 1 数）：`条件·星#3` = 「条件选择·星级优先」第 3 条（`穿透#n` = 「条件选择·穿透星级」第 n 条）。
+     * [withSub] 打开时追加 `·子23`（表内全局行号）—— 只在几张卡落在同一档时用，
+     * 说明组内先后（例如整色条件把守备 5 个系列一起提上来时）。
+     */
+    fun rankLabel(rid: Any?, ctx: Ctx?, withSub: Boolean = false): String {
+        val o = order ?: return "旧规则"
+        val r = o.rankOf(rid, ctx)
+        val base = when (r.band) {
+            RelicOrder.BAND_COND_PIERCE -> "穿透#${r.pos.toInt() + 1}"
+            RelicOrder.BAND_HIGH -> "高#${r.pos.toInt() + 1}"
+            RelicOrder.BAND_LOW -> "低#${r.pos.toInt() + 1}"
+            RelicOrder.BAND_STAR ->
+                if (r.pos < RelicOrder.STAR_POS_BASE) "条件·星#${r.pos.toInt() + 1}"
+                else "星表#${(r.pos - RelicOrder.STAR_POS_BASE).toInt() + 1}"
+
+            else -> "表外"
+        }
+        return if (withSub) "$base·子${r.sub.toInt()}" else base
+    }
+
+    /** 日志用本局上下文（未列出的「系列星 / 件数」= 0，条件里的阈值可以直接对着算） */
+    fun ctxLabel(ctx: Ctx): String {
+        fun g(k: String) = ctx.star[k] ?: 0
+        val famStar = ctx.familyStars.entries.filter { it.value != 0 }.sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value}" }
+        val famCnt = ctx.familyCount.entries.filter { it.value != 0 }.sortedBy { it.key }
+            .joinToString(",") { "${it.key}=${it.value}" }
+        return "层${ctx.area ?: "?"} dot${ctx.ownDot} 共${ctx.nRelics}件 " +
+            "boss[${ctx.bosses.sorted().joinToString(",")}] " +
+            "星{速${g("mark1")} 削${g("mark2")} 暴${g("mark3")} 强${g("mark4")} 守${g("mark5")}} " +
+            "系列星{$famStar} 件数{$famCnt}"
+    }
+
+    /** 三张候选各自落在哪一档（选中的打 ★），一行字符串，跑几轮后可直接比对 */
+    fun choiceTrace(cards: List<JSONObject>, picked: Int, ctx: Ctx): String {
+        // 有卡落在同一档时才补 `·子N`：否则读者看不出它俩为什么一个在前
+        val o = order
+        val tie = o != null && cards.map { o.rankOf(it.opt("rewardId"), ctx) }
+            .groupingBy { it.band to it.pos }.eachCount().any { it.value > 1 }
+        return cards.mapIndexed { i, c ->
+            (if (i == picked) "★" else "") + cardLabel(c) + "=" +
+                rankLabel(c.opt("rewardId"), ctx, withSub = tie)
+        }.joinToString(" | ")
     }
 
     // ────────────────────────── 选择 ──────────────────────────
@@ -280,24 +407,35 @@ class RelicPick(private val tables: RelicTables) {
     }
 
     /**
-     * ★★**同级遗物排序（唯一入口）**（2026-10-22 用户要求抽出来）：
-     * 把 [items] 按 [rankSameStar] 升序（越小越优先）稳定排序。
+     * ★★**同星级遗物排序（唯一入口）**（2026-10-22 用户要求抽出来）：
+     * 把 [items] 按同星口径升序（越小越优先）稳定排序。
      *
      * · `ctx != null` → 用完整规则（含本局持有状态：无 dot 最优先 / 吸血清零 / 守备阈值）；
      * · `ctx == null` → 只用静态系列/小类序（无本局状态；给 PC 对拍）；
      * · `tieBreak` 是同键兜底：三选一传 `choiceNum`，商店传价格。
      *
-     * 三选一：[sortChoices]（星级仍要比较）；商店：`ShopPlan.sortShopBucket`（星级已分桶，不比较）。
+     * ★**这是"无星"口径**（[RelicOrder.rankOf] 的 `starless`）：传进来的 [items] 已经是同一星级
+     * （商店按星分桶），星级维度整个不参与 —— 不比星级，"限2星以上/1★残片"也当成全部。
+     * 三选一不要用这个，用 [sortChoices]（那边要跨星比较）。
      */
     fun sortSameStar(
         items: List<JSONObject>,
         ctx: Ctx?,
         tieBreak: (JSONObject) -> Double = { 0.0 },
     ): List<JSONObject> = items.sortedWith(Comparator { a, b ->
-        val (ba, sa) = rankKey(a, ctx)
-        val (bb, sb) = rankKey(b, ctx)
-        var c = ba.compareTo(bb)
-        if (c == 0) c = sa.compareTo(sb)
+        var c = if (order != null) {
+            order.compare(
+                order.rankOf(a.opt("rewardId"), ctx, starless = true),
+                order.rankOf(b.opt("rewardId"), ctx, starless = true),
+                sameStar = true,
+            )
+        } else {
+            val (ba, sa) = rankKey(a, ctx)
+            val (bb, sb) = rankKey(b, ctx)
+            var v = ba.compareTo(bb)
+            if (v == 0) v = sa.compareTo(sb)
+            v
+        }
         if (c == 0) c = tieBreak(a).compareTo(tieBreak(b))
         c
     })
@@ -330,10 +468,27 @@ class RelicPick(private val tables: RelicTables) {
      * @return `(原索引, 卡)` 从优到劣
      */
     fun sortChoices(cards: List<JSONObject>, ctx: Ctx): List<Pair<Int, JSONObject>> {
+        fun cnRaw(i: Int, c: JSONObject): Double =
+            Py.num(c, "choiceNum")?.takeIf { it != 0.0 } ?: (i + 1).toDouble()
+
+        if (order != null) {
+            // 星级在档位里（星级优先区先比★，其它区先比位置），不再单独提一个 -rarity 项
+            return cards.withIndex()
+                .sortedWith(Comparator { x, y ->
+                    var c = order.compare(
+                        order.rankOf(x.value.opt("rewardId"), ctx),
+                        order.rankOf(y.value.opt("rewardId"), ctx),
+                    )
+                    if (c == 0) c = cnRaw(x.index, x.value).compareTo(cnRaw(y.index, y.value))
+                    c
+                })
+                .map { it.index to it.value }
+        }
+
         fun key(i: Int, c: JSONObject): List<Double> {
             val rid = c.opt("rewardId")
             val info = tables.rk(rid)
-            val cnRaw = Py.num(c, "choiceNum")?.takeIf { it != 0.0 } ?: (i + 1).toDouble()
+            val cnRaw = cnRaw(i, c)
             if (info == null) return listOf(1.0, 0.0, 99.0, 99.0, cnRaw)   // 无数据 → 排最后
             val (big, sub) = rankKey(c, ctx)                              // ★同级遗物序（同一入口）
             return listOf(0.0, -(Py.num(info, "rarity") ?: 0.0), big, sub, cnRaw)

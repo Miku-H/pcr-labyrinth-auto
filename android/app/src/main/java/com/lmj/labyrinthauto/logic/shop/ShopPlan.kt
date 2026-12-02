@@ -3,6 +3,7 @@ package com.lmj.labyrinthauto.logic.shop
 import com.lmj.labyrinthauto.data.RelicTables
 import com.lmj.labyrinthauto.logic.Py
 import com.lmj.labyrinthauto.logic.relic.RelicPick
+import com.lmj.labyrinthauto.logic.relic.RelicRules
 import org.json.JSONObject
 
 /**
@@ -63,6 +64,8 @@ class ShopPlan(
      * 所以「进店时已经买过几件」（闪退重进、买一半失败）天然是普通输入。
      */
     private val dp: Map<Int, ShopDp.Set>? = null,
+    /** 遗物顺序规则（[RelicPick] 的「多级表」）；`null` = 用旧的写死规则（对拍基线） */
+    private val relicRules: RelicRules? = null,
 ) {
 
     /** 最近一次 [shopPlan] 里 DP 给出的「买完是否刷新」（供 [refreshDecision] 用；同轮顺序固定） */
@@ -443,7 +446,7 @@ class ShopPlan(
     // ────────────────────────── ★同星级遗物顺序（2026-10-22）──────────────────────────
 
     /** 遗物序：三选一/商店共用 [RelicPick.sortSameStar]，这里只借它的表，不重写规则 */
-    private val relicPick = RelicPick(tables)
+    private val relicPick = RelicPick(tables, relicRules)
 
     /**
      * ★**商店排序**（2026-10-22 用户："三选一排序和商店排序分别做一个函数，都调用同级遗物排序"）：

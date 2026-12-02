@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import com.lmj.labyrinthauto.core.SecureStore
 import com.lmj.labyrinthauto.logic.EventRetreatRule
 import com.lmj.labyrinthauto.logic.LogicRule
+import com.lmj.labyrinthauto.logic.relic.RelicLayout
+import com.lmj.labyrinthauto.logic.relic.RelicRules
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
@@ -446,6 +448,30 @@ object RerollSettings {
             .putString(keyOfConds(EventRetreatRule.Mode.LOGIC), LogicRule.encode(rules))
             .apply()
     }
+
+    // ────────────────────────── 遗物顺序规则（2026-12-01）──────────────────────────
+
+    /**
+     * 遗物顺序规则的 key。存的是 [RelicLayout] 的 JSON（树状：颜色 + 族内顺序）。
+     *
+     * ★脏数据（缺系列、版本不符、解析失败）一律**整体回落默认预设**，不保留半截配置 ——
+     *   半截配置会让那张"25 个系列必须齐全"的表悄悄漏掉几族，比直接回默认更难查。
+     */
+    private const val KEY_RELIC_LAYOUT = "relicLayout"
+
+    fun loadRelicLayout(context: Context): RelicLayout =
+        RelicLayout.decode(
+            context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getString(KEY_RELIC_LAYOUT, null),
+        ) ?: RelicLayout.default()
+
+    fun saveRelicLayout(context: Context, layout: RelicLayout) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_RELIC_LAYOUT, layout.encode())
+            .apply()
+    }
+
+    fun loadRelicRules(context: Context): RelicRules = loadRelicLayout(context).toRules()
 
     // ────────────────────────── 点击探测间隔（2026-11-17 用户）──────────────────────────
     /**

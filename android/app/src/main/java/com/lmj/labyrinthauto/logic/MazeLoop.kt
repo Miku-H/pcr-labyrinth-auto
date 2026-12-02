@@ -412,12 +412,15 @@ object MazeLoop {
         }
         // 商店决策层（PC shop_plan / refreshDecision）；
         // ★精确 DP（3 层 b=3 / 5 层 b=2）优先接管「买几件 + 买完刷不刷」，4 层与关闭时走 PC 旧逻辑
+        // ★遗物序走「多级表」引擎（2026-12-01）：表来自设置页（策略 → 遗物选择），每局读一次
+        val relicRules = RerollSettings.loadRelicRules(ctx)
         val shopPlan = ShopPlan(
             GameData.relicTables(ctx),
             dp = if (RerollSettings.loadShopUseDp(ctx)) GameData.shopDp(ctx) else null,
+            relicRules = relicRules,
         )
         // 遗物三选一决策层（PC RelicPick）
-        relicPick = RelicPick(GameData.relicTables(ctx))
+        relicPick = RelicPick(GameData.relicTables(ctx), relicRules)
         // 编队决策层要用：关卡判定表（boss/ex）+ 加速遗物技能值口径（PC: party_ctx_cached / _ex_resolve）
         PartyPlan.loadTables(ctx)
         // 本局遗物决策用的"已遇 Boss / 已点次数"状态
@@ -3326,6 +3329,7 @@ object MazeLoop {
      * ★★cs128 续局（2026-11-21 用户报障）：**每次节点 fire 后把 token + firedNode 按 enterId 落盘**
      * （[LogicTokenStore]）；重启 App 续接同一局时第一次 fire 前按 enterId 读回，token 接着算
      * （朋友=2 → 下个节点 3，不再从 1 开始）、同一节点也不重复 fire。新局 enterId 不同 ⇒ 从 0。
+     * ★「停止运行」是例外：判定即终局 ⇒ [requestRunEnd] 会清掉快照，下一轮重新判（见那里的注释）。
      */
     private fun logicRuleFire(st: org.json.JSONObject) {
         if (pendingEventRetreat != null) return
@@ -3370,6 +3374,13 @@ object MazeLoop {
     private fun requestRunEnd(detail: String) {
         AppState.addLog("凹分条件 2（逻辑）：$detail → 停止运行（不撤退、不开下一局）")
         runEndRequested = true
+        // ★2026-12-02（用户实测："EX 时 +1、>=1 停"却过了两个节点才停）：
+        //   这局的判定已经有结论 ⇒ 把 token 快照清掉。
+        //   「停止运行」不撤退，游戏会停在原迷宫；下次「一键黎明界」沿用同一座迷宫（enterId 不变）
+        //   会读回 朋友=1 + 上次 fire 节点 ⇒ 那个节点被去重跳过、规则不会再判，
+        //   要等下一个新节点 fire 才命中「朋友>=1」⇒ 表现成"迟了两个节点"。
+        //   清掉后新一轮从 0 开始，重新走到那个 EX 就会照常"遇到即停"。
+        appCtx?.let { ctx -> runCatching { LogicTokenStore.clear(ctx) } }
     }
 
     /**
@@ -3870,7 +3881,7 @@ object MazeLoop {
             // ★读不到持有遗物 ⇒ 传 null（只用静态系列序），别拿"空持有"当真：
             //   那会让 dot 判成"本局还没有 → -2 最优先"，排序会跑偏。下次轮询再试。
             if (own == null) null
-            else relicPick.relicCtx(own, area, bossByArea[3]).also { shopRelicCtx = it }
+            else relicPick.relicCtx(own, area, bossByArea[3], bossByArea[5]).also { shopRelicCtx = it }
         }
         // ★上一件的**到账确认**（2026-11-02 用户："判断'买了'的依据是什么"）：
         //   点完不立刻扣清单，这里读回货架核对，**确认真买到才扣**；没到账就不扣、下一轮再点。
@@ -5851,7 +5862,7 @@ object MazeLoop {
         }
         val area = (st.opt("area") as? Number)?.toInt()
         val own = AgentApi.labOwnRelics()
-        val ctx = relicPick.relicCtx(own, area, bossByArea[3])
+        val ctx = relicPick.relicCtx(own, area, bossByArea[3], bossByArea[5])
         val k = relicPick.pickCard(cards, ctx)
         val c = cards[k]
         // ★照 PC：卡片**还没落位**（决定坐标在屏外，入场动画中）→ 本轮**不点、也不计入已点次数**，
@@ -5923,8 +5934,9 @@ object MazeLoop {
                 "遗物：" + relicPick.relicLabel(c.opt("rewardId")).ifBlank { c.opt("rewardId").toString() },
             )
             AppState.addLog(
-                "[遗物] 选 ${c.opt("rewardId")}（${cards.size} 张里认表 $known 张）：候选=[${cards.map { it.opt("rewardId") }}] " +
-                    "理由=${relicPick.relicPickNote(c, ctx)} ｜LTD候选=${ltdChoicesBrief()}",
+                "[遗物] 选 ${relicPick.cardLabel(c)}（${relicPick.rankLabel(c.opt("rewardId"), ctx)}）｜" +
+                    "三张: ${relicPick.choiceTrace(cards, k, ctx)} ｜本局: ${relicPick.ctxLabel(ctx)}" +
+                    " ｜LTD候选=${ltdChoicesBrief()}",
             )
             // ★★选完卡**就地**把「收到遗物」单弹点掉（轻读 + tapAndCheck，2026-11-09）。
             //   落点按节点类型分叉：遗物节点(RELIC)→地图；战斗节点(NORMAL/HARD/BOSS/EX…)→角色三选一页，
