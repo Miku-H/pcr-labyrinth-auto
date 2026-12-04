@@ -377,6 +377,7 @@ object MazeLoop {
         stopReason = null                    // ★本局停手原因从头记（悬浮窗提示用）
         scoreChaseChecked = false            // ★凹分检测：每局重置（新局重新查一次）
         scorePointChecked.clear()            // ★积分自检：进区检查点每局重新查（Step3）
+        saidJudgeNull = false                 // ★Step4：积分P 读不到局面的告警每局重新报一次
         pendingEventRetreat = null            // ★条件 2：上局命中的断言不能带到本局
         saidLogicMode2 = false
         eventRuleTracker = EventRetreatRule.Tracker()   // ★条件 2：断言进度每局从头算
@@ -2093,6 +2094,9 @@ object MazeLoop {
     /** ★积分自检（Step3）：本局已经查过进区检查点的区号（2/3/4/5 各一次，每局清空） */
     private val scorePointChecked = HashSet<Int>()
 
+    /** 规则里写了「积分P」但这次读不到局面 —— 只报一次，别每节点刷屏 */
+    private var saidJudgeNull = false
+
     /**
      * ★凹分模式·条件 2：**已经命中断言、等回到地图再撤**（2026-11-03 用户需求）。
      *
@@ -3337,7 +3341,7 @@ object MazeLoop {
      * （朋友=2 → 下个节点 3，不再从 1 开始）、同一节点也不重复 fire。新局 enterId 不同 ⇒ 从 0。
      * ★「停止运行」是例外：判定即终局 ⇒ [requestRunEnd] 会清掉快照，下一轮重新判（见那里的注释）。
      */
-    private fun logicRuleFire(st: org.json.JSONObject) {
+    private suspend fun logicRuleFire(st: org.json.JSONObject) {
         if (pendingEventRetreat != null) return
         val ctx = appCtx ?: return
         if (!RerollSettings.loadScoreChaseOn(ctx)) return
@@ -3479,9 +3483,16 @@ object MazeLoop {
      *
      * @param exEnemy 当前 EX 敌人 unitId（0 = 非 EX 预览页；只有 ExEnemyAtom 会用到，其他规则不受影响）
      */
-    private fun logicFireCore(area: Int, nodeKey: String, exEnemy: Int): List<LogicRule.Fired> {
+    private suspend fun logicFireCore(area: Int, nodeKey: String, exEnemy: Int): List<LogicRule.Fired> {
         logicFiredNode = nodeKey
-        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy))
+        // ★Step4：只有规则里真的写了「积分 P」才去读局面（角色/遗物 2 次 RPC + 地图摊算）；
+        //   读不到就传 null ⇒ 带 P 的原子本次不成立（宁可不动，也不在不知道分数时乱撤）。
+        val judge = if (!logicEngine.usesPoints) null else runCatching { scoreJudgeNow(area) }.getOrNull()
+        if (logicEngine.usesPoints && judge == null && !saidJudgeNull) {
+            saidJudgeNull = true
+            AppState.addLog("[!] 规则里有「积分P」，但这次读不到局面（角色/遗物）→ 该条件本次不成立")
+        }
+        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy, judge))
         nodeEventFacts.clear()
         if (logicEnterId > 0L && appCtx != null) {
             LogicTokenStore.save(appCtx!!, logicEnterId, logicEngine.tokens, logicFiredNode ?: "")
@@ -5531,6 +5542,31 @@ object MazeLoop {
      *
      * @return true = 已发起撤退（调用方 `return`，本轮不再移动）
      */
+    /**
+     * 整张地图的节点列表：优先用 [Route] 已经缓存的那份（进区/重算路线时更新，是新鲜的），
+     * 没有就直接读一次 `labMap`。
+     */
+    private suspend fun mapPanels(): List<JSONObject> = Route.cachedPanels().ifEmpty {
+        val a = runCatching { AgentApi.labMap() }.getOrNull()?.optJSONArray("panels")
+        if (a == null) emptyList() else (0 until a.length()).mapNotNull { a.opt(it) as? JSONObject }
+    }
+
+    /**
+     * 现算一次积分判定：角色/遗物件数（[labSnap]）+ 整图剩余供给（[ScorePoint.supplyNow]）+ 目标分/难度。
+     * 读不到数量（-1）⇒ 返回 null，调用方按"没有局面"处理。
+     *
+     * Step3 的进区检查点与 Step4 的逻辑规则「积分 P」共用这一条路径，口径不会分叉。
+     */
+    private suspend fun scoreJudgeNow(area: Int): ScorePoint.Judge? {
+        val ctx = appCtx ?: return null
+        val snap = labSnap()
+        if (snap.units < 0 || snap.relics < 0) return null
+        val sup = ScorePoint.supplyNow(mapPanels(), area)
+        val target = RerollSettings.loadScorePointTarget(ctx)
+        val diff = RerollSettings.loadConfig(ctx).difficulty.coerceIn(1, 5)
+        return ScorePoint.judge(area, snap.units, snap.relics, target, diff, sup.exp, sup.max)
+    }
+
     private suspend fun scorePointCheckOnEnter(input: InputBackend, st: JSONObject): Boolean {
         val area = (st.opt("area") as? Number)?.toInt() ?: return false
         if (area < 2 || area > 5) return false
@@ -5545,11 +5581,7 @@ object MazeLoop {
             return false
         }
         // 整图：优先用 Route 已经缓存的那份（进区时路线刚重算过，是新鲜的）；没有就直接读一次
-        val panels = Route.cachedPanels().ifEmpty {
-            val a = runCatching { AgentApi.labMap() }.getOrNull()?.optJSONArray("panels")
-            if (a == null) emptyList()
-            else (0 until a.length()).mapNotNull { a.opt(it) as? JSONObject }
-        }
+        val panels = mapPanels()
         val sup = ScorePoint.supplyNow(panels, area)
         val table = ScorePoint.supplyOf(area)
         val target = RerollSettings.loadScorePointTarget(ctx)

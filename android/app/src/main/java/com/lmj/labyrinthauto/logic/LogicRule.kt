@@ -14,8 +14,10 @@ import org.json.JSONObject
  * ```
  * 条件A [且/或 条件B]  →  动作
  * ```
- *  · 条件原子：① 遇到 [事件族]（且结果是 [结果]）；② 标记/层数 [</>/=/<=/>=] 整数。
- *  · 标记：**8 个固定标记**（[TOKEN_COUNT]，显示名见 [TOKEN_NAMES]）+ 当前层数。
+ *  · 条件原子：① 遇到 [事件族]（且结果是 [结果]）；② 标记/层数/积分P [</>/=/<=/>=] 整数。
+ *  · 标记：**8 个固定标记**（[TOKEN_COUNT]，显示名见 [TOKEN_NAMES]）+ 当前层数 + 积分 P。
+ *    ★积分 P（Step4）：`P = 目标分 − 预期终局分`，`≤ 0` 达标；两套口径 [Variable.Points]（期望）/
+ *    [Variable.PointsBest]（乐观上限）。局面读不到时该原子恒为假。
  *  · 动作：**撤退** / **停止运行** / **修改标记**（加 / 减 / 设为，钳制 [TOKEN_MIN]..[TOKEN_MAX]）。
  *    ★「停止运行」= 不再操作、直接结束整轮运行（不撤退重跑、不开下一局），与撤退并列。
  *
@@ -122,10 +124,20 @@ object LogicRule {
         }
     }
 
-    /** 标记或层数：8 个标记之一 / 当前层数 */
+    /** 标记 / 层数 / 积分 P */
     sealed class Variable {
         data class Tok(val i: Int) : Variable()
         data object Area : Variable()
+
+        /**
+         * **积分 P**（Step4，2026-12-04）：`P = 目标分 − 预期终局分`，`≤ 0` 就是够。
+         * 数值来自 [Ctx.judge]（本节点结束时的局面 + 整图现算的 Δ）；
+         * ★**读不到局面（[Ctx.judge] 为 null）时这个原子恒为假** —— 宁可不动，也别在不知道分数时乱撤。
+         */
+        data object Points : Variable()
+
+        /** **积分 P（上限口径）**：用乐观 Δ 算出来的 P。`> 0` ⇒ 期望和乐观都不够（必死）。 */
+        data object PointsBest : Variable()
     }
 
     /** 条件原子 */
@@ -192,8 +204,15 @@ object LogicRule {
     /**
      * 一次 fire 的上下文。
      * [exEnemy] = 预览页读到的当前 EX 敌人 unitId（0 = 非预览页 / 不是 EX 格）。
+     * [judge] = 本节点结束时的积分判定（Step4；`null` = 读不到局面 ⇒ 带「积分 P」的原子一律不成立）。
+     * 只有规则里真的用到积分 P 时调用方才会去读（见 [Engine.usesPoints]），否则一次 RPC 都不多发。
      */
-    data class Ctx(val area: Int, val events: List<EventFact>, val exEnemy: Int = 0)
+    data class Ctx(
+        val area: Int,
+        val events: List<EventFact>,
+        val exEnemy: Int = 0,
+        val judge: ScorePoint.Judge? = null,
+    )
 
     /** fire 的结果：命中第几条规则 + 动作 + 给日志的一句话 */
     data class Fired(val index: Int, val act: Act, val log: String)
@@ -201,6 +220,17 @@ object LogicRule {
     /** 规则引擎：token 状态 + 按顺序求值 */
     class Engine(var rules: List<Rule> = emptyList()) {
         val tokens = IntArray(LogicRule.TOKEN_COUNT)
+
+        /**
+         * 这批规则里有没有用到「积分 P」。
+         * ★调用方（`MazeLoop`）只有为 true 才去读角色/遗物数量 + 整图（2 次 RPC + 地图摊算），
+         *   没写积分规则的局一次都不多花。
+         */
+        val usesPoints: Boolean
+            get() = rules.any { usesPoints(it.a) || (it.b?.let { b -> usesPoints(b) } ?: false) }
+
+        private fun usesPoints(a: Atom): Boolean =
+            a is Atom.CompareAtom && (a.v is Variable.Points || a.v is Variable.PointsBest)
 
         /** 每局重置：token 全 0 */
         fun reset() {
@@ -257,11 +287,14 @@ object LogicRule {
         private fun eval(atom: Atom, ctx: Ctx): Boolean = when (atom) {
             is Atom.EventAtom -> evalEvent(atom, ctx.events)
             is Atom.CompareAtom -> {
-                val v = when (atom.v) {
-                    is Variable.Tok -> token(atom.v.i)
+                val v: Int? = when (val x = atom.v) {
+                    is Variable.Tok -> token(x.i)
                     Variable.Area -> ctx.area
+                    // ★局面没读到 ⇒ 返回 null ⇒ 原子不成立（不猜、不乱撤）
+                    Variable.Points -> ctx.judge?.pExp
+                    Variable.PointsBest -> ctx.judge?.pBest
                 }
-                atom.op.test(v, atom.n)
+                v != null && atom.op.test(v, atom.n)
             }
             is Atom.ExEnemyAtom -> ctx.exEnemy > 0 && ctx.exEnemy in atom.exIds
         }
@@ -296,6 +329,8 @@ object LogicRule {
     fun variableName(v: Variable): String = when (v) {
         is Variable.Tok -> tokenName(v.i)
         Variable.Area -> "当前层数"
+        Variable.Points -> "积分P"
+        Variable.PointsBest -> "积分P(上限)"
     }
 
     fun atomText(a: Atom): String = when (a) {
@@ -327,7 +362,7 @@ object LogicRule {
     /**
      * 形如 `[{"a":{…},"l":"and","b":{…},"x":{…}},…]`。字段名压到最短。
      *  · 原子 `t`：`e`=事件（"e" 事件id数组 / "r" 结果id）；`c`=比较（"v" 变量 / "o" 比较符 / "n" 值）
-     *  · 变量 "v"：`t0`..`t7` = token 下标，`a` = 层数
+     *  · 变量 "v"：`t0`..`t7` = token 下标，`a` = 层数，`p` = 积分P（期望），`pb` = 积分P（上限）
      *  · 动作 "x"：`{"t":"ret"}` 撤退 / `{"t":"end"}` 停止运行 / `{"t":"tk","i":0,"p":"add","n":1}` 修改标记
      */
     fun encode(rules: List<Rule>): String {
@@ -370,6 +405,8 @@ object LogicRule {
             .put("v", when (val v = a.v) {
                 is Variable.Tok -> "t${v.i}"
                 Variable.Area -> "a"
+                Variable.Points -> "p"
+                Variable.PointsBest -> "pb"
             })
             .put("o", a.op.key)
             .put("n", a.n)
@@ -392,6 +429,8 @@ object LogicRule {
             "c" -> {
                 val v = when (val s = o.optString("v")) {
                     "a" -> Variable.Area
+                    "p" -> Variable.Points
+                    "pb" -> Variable.PointsBest
                     else -> {
                         val i = s.removePrefix("t").toIntOrNull() ?: return null
                         if (i !in 0 until LogicRule.TOKEN_COUNT) return null

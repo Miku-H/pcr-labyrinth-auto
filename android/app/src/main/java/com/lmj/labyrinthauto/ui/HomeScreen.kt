@@ -1568,7 +1568,9 @@ private fun LogicRuleEditor(
     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Text(
             "规则按顺序执行：修改标记后后面的规则立刻看到新值；遇到「撤退」或「停止运行」即停止。" +
-                "每个节点只判定一次：EX 战斗在预览页判（含事件里的 EX），其余在回地图时判。",
+                "每个节点只判定一次：EX 战斗在预览页判（含事件里的 EX），其余在回地图时判。" +
+                "\n「积分P」= 目标分 − 预期终局分（口径见上面的积分自检卡）：P ≤ 0 就够；" +
+                "「期望」用平均供给，「上限」用乐观供给——上限也 > 0 就真的没救了。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1730,7 +1732,7 @@ private fun LogicRuleRow(
 private enum class LogicActKind { RETREAT, RUN_END, TOK }
 
 /** 条件原子第一层的类型下拉 */
-private enum class LogicAtomKind { EVENT, AREA, TOK, EX }
+private enum class LogicAtomKind { EVENT, AREA, TOK, POINTS, EX }
 
 /** 一个条件原子：类型下拉（遇到事件 / 当前层数 / 标记 / 遇到EX敌人）+ 对应控件 */
 @Composable
@@ -1747,8 +1749,11 @@ private fun LogicAtomRow(
         }
         val kind = when (atom) {
             is LogicRule.Atom.EventAtom -> LogicAtomKind.EVENT
-            is LogicRule.Atom.CompareAtom ->
-                if (atom.v is LogicRule.Variable.Tok) LogicAtomKind.TOK else LogicAtomKind.AREA
+            is LogicRule.Atom.CompareAtom -> when (atom.v) {
+                is LogicRule.Variable.Tok -> LogicAtomKind.TOK
+                is LogicRule.Variable.Points, is LogicRule.Variable.PointsBest -> LogicAtomKind.POINTS
+                else -> LogicAtomKind.AREA
+            }
             is LogicRule.Atom.ExEnemyAtom -> LogicAtomKind.EX
         }
         tinyEnumDropdown(
@@ -1759,6 +1764,7 @@ private fun LogicAtomRow(
                     LogicAtomKind.EVENT -> "遇到事件"
                     LogicAtomKind.AREA -> "当前层数"
                     LogicAtomKind.TOK -> "标记"
+                    LogicAtomKind.POINTS -> "积分P"
                     LogicAtomKind.EX -> "遇到EX敌人"
                 }
             },
@@ -1775,6 +1781,10 @@ private fun LogicAtomRow(
                         val i = (cmp?.v as? LogicRule.Variable.Tok)?.i ?: 0
                         onEdit(LogicRule.Atom.CompareAtom(LogicRule.Variable.Tok(i), cmp?.op ?: LogicRule.Op.EQ, cmp?.n ?: 0))
                     }
+                    // ★Step4：默认写成「P > 0」—— 最常用的一句（期望不够就撤）
+                    LogicAtomKind.POINTS -> onEdit(
+                        LogicRule.Atom.CompareAtom(LogicRule.Variable.Points, cmp?.op ?: LogicRule.Op.GT, cmp?.n ?: 0),
+                    )
                     LogicAtomKind.EX -> onEdit(
                         LogicRule.Atom.ExEnemyAtom(exGroups.firstOrNull()?.ids ?: emptyList()),
                     )
@@ -1807,14 +1817,29 @@ private fun LogicAtomRow(
                 }
             }
             is LogicRule.Atom.CompareAtom -> {
-                // 第一层已选「标记」时才出 8 个标记名；「当前层数」没有这一步
-                if (atom.v is LogicRule.Variable.Tok) {
-                    tinyEnumDropdown(
+                val vv = atom.v   // 取出来再 when，避免对成员做 smart cast
+                when (vv) {
+                    // 第一层已选「标记」时才出 8 个标记名；「当前层数」没有这一步
+                    is LogicRule.Variable.Tok -> tinyEnumDropdown(
                         items = (0 until LogicRule.TOKEN_COUNT).toList(),
-                        selected = atom.v.i,
+                        selected = vv.i,
                         label = { LogicRule.tokenName(it) },
                         onPick = { onEdit(atom.copy(v = LogicRule.Variable.Tok(it))) },
                     )
+                    // 「积分P」再分两套口径：期望（P≤0 达标）/ 上限（乐观 P，>0 即必死）
+                    is LogicRule.Variable.Points, is LogicRule.Variable.PointsBest -> tinyEnumDropdown(
+                        items = listOf(true, false),
+                        selected = vv is LogicRule.Variable.Points,
+                        label = { if (it) "期望" else "上限" },
+                        onPick = {
+                            onEdit(
+                                atom.copy(
+                                    v = if (it) LogicRule.Variable.Points else LogicRule.Variable.PointsBest,
+                                ),
+                            )
+                        },
+                    )
+                    else -> Unit
                 }
                 tinyEnumDropdown(
                     items = LogicRule.Op.entries,
@@ -1856,9 +1881,10 @@ private fun <T> tinyEnumDropdown(
 }
 
 /**
- * 逻辑规则编辑器里的行内整数输入（与行内下拉同款下划线小字，可负，最多 4 字符）。
+ * 逻辑规则编辑器里的行内整数输入（与行内下拉同款下划线小字，可负，最多 6 字符）。
  * ★2026-11-29 用户：删空时别立刻显示 0（否则想输 4 会变成 40）——编辑中用 [draft] 允许空串，
  * 失焦才回填显示 value。规则值本身仍是 Int（删空时按 0 处理并写回，只是显示层先不显）。
+ * ★2026-12-04：4 → 6 字符，因为「积分P」的阈值是分数（-1200 ~ 53000），4 位装不下。
  */
 @Composable
 private fun tinyNumField(value: Int, onValue: (Int) -> Unit) {
@@ -1867,7 +1893,7 @@ private fun tinyNumField(value: Int, onValue: (Int) -> Unit) {
     BasicTextField(
         value = draft ?: value.toString(),
         onValueChange = { s ->
-            val filtered = s.filter { it.isDigit() || it == '-' }.take(4)
+            val filtered = s.filter { it.isDigit() || it == '-' }.take(6)
             draft = filtered
             onValue(filtered.toIntOrNull() ?: 0)
         },
