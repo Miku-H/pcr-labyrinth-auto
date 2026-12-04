@@ -1152,6 +1152,9 @@ private fun StrategyTab() {
                 }
             }
         }
+        // ★「积分自检」放凹分模式上面（2026-12-04 用户）：P 判定的**可视化入口**，
+        //   只读不参与流程 —— 撤退点等下一步接进 MazeLoop 后再挂在这里下面。
+        item { ScorePointCard(context) }
         // ★凹分模式放最后（2026-11-01 用户）：总开关关闭时，卡片下面的内容整块不显示
         item { ScoreChaseCard(context) }
     }
@@ -2864,9 +2867,10 @@ private fun StatusLine(label: String, value: String, dot: Color) {
     }
 }
 
-/** 区块标题：一小段主色竖条 + 标题（代替"一堆小字"的分段方式） */
+/** 区块标题：一小段主色竖条 + 标题（代替"一堆小字"的分段方式）。
+ *  ★internal（不是 private）：[ScorePointCard] 在另一个文件里也要用同一个标题样式。 */
 @Composable
-private fun SectionTitle(text: String, modifier: Modifier = Modifier) {
+internal fun SectionTitle(text: String, modifier: Modifier = Modifier) {
     Row(modifier, verticalAlignment = Alignment.CenterVertically) {
         Box(
             Modifier

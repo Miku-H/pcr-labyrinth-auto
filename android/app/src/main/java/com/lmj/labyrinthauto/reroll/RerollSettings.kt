@@ -5,6 +5,7 @@ import android.content.SharedPreferences
 import com.lmj.labyrinthauto.core.SecureStore
 import com.lmj.labyrinthauto.logic.EventRetreatRule
 import com.lmj.labyrinthauto.logic.LogicRule
+import com.lmj.labyrinthauto.logic.ScorePoint
 import com.lmj.labyrinthauto.logic.relic.RelicLayout
 import com.lmj.labyrinthauto.logic.relic.RelicRules
 import org.json.JSONArray
@@ -380,6 +381,47 @@ object RerollSettings {
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
             .edit()
             .putInt("scoreChaseBase", base.coerceIn(SCORE_BASE_MIN, SCORE_BASE_MAX) / SCORE_BASE_STEP * SCORE_BASE_STEP)
+            .apply()
+    }
+
+    // ── 积分自检（P 判定，2026-12-04 用户）────────────────────────────────────
+    //   只存**面板上次的值**：目标分 + 区/角色/遗物（读不到游戏时还能接着看）。
+    //   判定口径全在 [ScorePoint] 里，这里不存任何导数/结论，避免两处口径打架。
+
+    /** 目标分（[ScorePoint.TARGETS] 之一），默认 52,000 */
+    fun loadScorePointTarget(context: Context): Int {
+        val v = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getInt("scorePointTarget", ScorePoint.TARGET_DEFAULT)
+        return if (v in ScorePoint.TARGETS) v else ScorePoint.TARGET_DEFAULT
+    }
+
+    fun saveScorePointTarget(context: Context, target: Int) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("scorePointTarget", if (target in ScorePoint.TARGETS) target else ScorePoint.TARGET_DEFAULT)
+            .apply()
+    }
+
+    /**
+     * 面板上次的局面：`[0]=区 [1]=角色数 [2]=遗物件数`。
+     * 初值 3 区 / S=32 的那一组（30 角色 + 1 遗物）—— 只是让面板一打开就有个数可看，
+     * 真值靠「读取」按钮或滑块覆盖。
+     */
+    fun loadScorePointSnap(context: Context): IntArray {
+        val sp = context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+        return intArrayOf(
+            sp.getInt("scorePointArea", 3).coerceIn(1, 6),
+            sp.getInt("scorePointUnits", 30).coerceIn(0, 99),
+            sp.getInt("scorePointRelics", 1).coerceIn(0, 60),
+        )
+    }
+
+    fun saveScorePointSnap(context: Context, area: Int, units: Int, relics: Int) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("scorePointArea", area.coerceIn(1, 6))
+            .putInt("scorePointUnits", units.coerceIn(0, 99))
+            .putInt("scorePointRelics", relics.coerceIn(0, 60))
             .apply()
     }
 
