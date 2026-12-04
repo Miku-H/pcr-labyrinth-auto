@@ -9,6 +9,7 @@ plugins {
 android {
     namespace = "com.lmj.labyrinthauto"
     compileSdk = 35
+    buildToolsVersion = "34.0.0"   // diag: 试 d8 34 是否避开 ART VerifyError
 
     // 反馈通道：**issue 专属小号**的令牌随包分发（2026-11-01 用户方案）。
     // 安全边界：该小号对发布仓库只有"观察者"权限（实测改不了 Release），诊断包只能传到它自己的

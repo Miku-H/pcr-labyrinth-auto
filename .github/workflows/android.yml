@@ -43,7 +43,7 @@ jobs:
       - name: Android SDK（cmdline-tools + 许可）
         uses: android-actions/setup-android@v3
         with:
-          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+          packages: "platform-tools platforms;android-35 build-tools;34.0.0"
 
       # Gradle 与依赖缓存：首次 4~8 分钟，之后 2~3 分钟
       - name: Gradle 缓存
