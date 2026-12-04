@@ -1,5 +1,6 @@
 package com.lmj.labyrinthauto.logic
 
+import org.json.JSONObject
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -36,10 +37,11 @@ import kotlin.math.roundToInt
  *
  * ## Δ 剩余供给（S 单位）
  *
- * [SUPPLY] 是 10 局实测的**进区 → 终局**增量（`区间供给_实测10局.csv`，检查点取该区首个事件前值），
- * 结构性依据：进 3 区 S 恒 = 32（9/9 局）、遗物节点恒给 3 件 = 6 S（2611 次）、地图固定 53 节点。
- * **只按"进第几区"给**，不看剩余节点 —— 剩余节点数要等 Step3 接进 `MazeLoop` 的地图状态才能现算，
- * 那时再给 [judge] 传精确的 `deltaExp/deltaMax` 即可（这两个参数本来就是留的注入口）。
+ * 两套来源，**同一口径**（进区实测值必须一致，否则就是摊法有问题）：
+ *  · [supplyOf] —— 只按"进第几区"查表（10 局实测 `区间供给_实测10局.csv`；结构性依据：
+ *    进 3 区 S 恒 = 32（9/9 局）、遗物节点恒给 3 件 = 6 S（2611 次）、地图固定 53 节点）。面板默认用它。
+ *  · [supplyNow] —— **从整张地图现算**（Step3，`MazeLoop` 的进区检查点用）：按各区剩余节点权重
+ *    摊 [AREA_SUPPLY]，刚进区时结果与查表**完全相同**，清掉节点后按比例变小。
  */
 object ScorePoint {
 
@@ -88,17 +90,149 @@ object ScorePoint {
     /** 剩余供给（S）：期望 / 乐观（上限） */
     data class Supply(val exp: Double, val max: Double)
 
-    private val SUPPLY: Map<Int, Supply> = mapOf(
-        1 to Supply(104.0, 120.0),
-        2 to Supply(84.0, 96.0),
-        3 to Supply(71.0, 79.0),
-        4 to Supply(37.0, 40.0),
+    /**
+     * **每一区自己**的实测供给（S）= 「进 a 区」到「进 a+1 区」之间的增量，
+     * 来源同上（10 局实测，`区间供给_实测10局.csv`）：1 区 20、2 区 13、3 区 34、4 区 12、5 区 25，合计 104。
+     *
+     * 为什么按区存而不是只存"进区到终局"：[supplyNow] 要按**各区剩余节点比例**摊，
+     * 摊完再逐区相加，这样「刚好进区（一个节点没走）」自然回到实测值，不会因为摊法引入偏差。
+     */
+    private val AREA_SUPPLY: Map<Int, Supply> = mapOf(
+        1 to Supply(20.0, 24.0),
+        2 to Supply(13.0, 17.0),
+        3 to Supply(34.0, 39.0),
+        4 to Supply(12.0, 12.0),
         5 to Supply(25.0, 28.0),
-        6 to Supply(0.0, 0.0),
     )
+
+    /** 进 [area] 区时，从这一刻到终局还能涨多少 S = 该区及之后各区 [AREA_SUPPLY] 之和 */
+    private val SUPPLY: Map<Int, Supply> = (1..6).associateWith { a ->
+        var e = 0.0
+        var m = 0.0
+        for (i in a..5) {
+            val s = AREA_SUPPLY[i] ?: continue
+            e += s.exp
+            m += s.max
+        }
+        Supply(e, m)
+    }
 
     /** 进 [area] 区时，从这一刻到终局还能涨多少 S（区号超范围按最近的一头取） */
     fun supplyOf(area: Int): Supply = SUPPLY[area.coerceIn(1, 6)] ?: Supply(0.0, 0.0)
+
+    /**
+     * 一个**遗物格**的实测供给：6 S（= 3 件遗物）。2611 次观测里恒为 3 件，是这套模型里最硬的一条。
+     *
+     * 计算时它**不参与摊**：每区先按 `6 × 遗物格数` 精确扣，剩下的（事件/商店/战斗）才按权重摊。
+     */
+    private const val RELIC_NODE_S = 6.0
+
+    /**
+     * **非遗物**节点的相对权重 —— 只决定「一个区扣掉遗物格之后，剩下的供给怎么摊到事件/商店/战斗上」。
+     *
+     * 事件 2.6 / 商店 1.6 / 战斗 0.5 是按「事件链期望（钓鱼 2.12 / 料理 1.43 / 老虎机 4.06 S）
+     * + 商店金币折算（585 金 = 1 S）」排的相对比例；绝对值由 [AREA_SUPPLY] 减掉遗物部分后**反解**，
+     * 所以这几个数只影响"清掉一个事件格 Δ 掉多少"，不影响进区那一刻的总量。
+     * 类型 1（NONE）和 8（BOSS）权重 0：走了也不给 S。
+     */
+    private val NODE_WEIGHT: Map<Int, Double> = mapOf(
+        2 to 0.5,   // NORMAL
+        3 to 0.5,   // HARD
+        4 to 0.5,   // TICKET
+        5 to 2.6,   // EVENT
+        7 to 1.6,   // SHOP
+    )
+
+    fun nodeWeight(blockType: Int?): Double = NODE_WEIGHT[blockType ?: 0] ?: 0.0
+
+    /**
+     * 节点是否已经走过。
+     *
+     * ★agent 的 `labMap` 里字段名是 **`isVisited`**（`acd-0x44`，0/1），不是 `visited`
+     *   （`agent_base.js` 的 panels 构造里写死了 `isVisited`）；先读它，再兼容 `visited`
+     *   （PC 时代的 fixture/`labyrinth_state.json` 里叫 `visited`）。两种都认，读不到当"没走过"。
+     */
+    private fun isVisited(n: JSONObject): Boolean {
+        val v = n.opt("isVisited") ?: n.opt("visited")
+        return when (v) {
+            is Number -> v.toInt() != 0
+            is Boolean -> v
+            else -> false
+        }
+    }
+
+    /**
+     * **从整张地图现算**「从 [fromArea] 区（含）到终局」的剩余供给（Step3 用这个，不再只按进区查表）。
+     *
+     * 每区两段算，再逐区相加：
+     * ```
+     * 遗物格   = 6 S × 该区剩余遗物格数                        ← 实测硬值，不摊
+     * 其余节点 = (该区供给 − 6×遗物格总数) × (剩余权重/总权重)   ← 事件/商店/战斗按比例
+     * ```
+     * 于是：
+     *   · 刚进区（一个没走）⇒ 两段相加 **正好等于** [AREA_SUPPLY] 的实测值（口径不漂，单测钉死）
+     *   · 清掉一个遗物格 ⇒ 该区 **精确** 少 6 S（不是按节点数摊成小数）
+     *   · 该区没有非遗物节点（退化图）⇒ 只剩遗物那段，每颗仍算 6 S
+     *   · 地图没读到 / 拿到的不是这批节点（没有 fromArea 及之后的区块）⇒ **退回查表**，不猜
+     *
+     * @param panels 整张地图的节点（`labMap().panels`，含 `area`/`blockType`/`isVisited`）
+     */
+    fun supplyNow(panels: List<JSONObject>, fromArea: Int): Supply {
+        val from = fromArea.coerceIn(1, 6)
+        if (from >= 6) return Supply(0.0, 0.0)
+        // 每区：遗物格总数/剩余数、非遗物权重总数/剩余数
+        val relicTot = HashMap<Int, Double>()
+        val relicLeft = HashMap<Int, Double>()
+        val otherTot = HashMap<Int, Double>()
+        val otherLeft = HashMap<Int, Double>()
+        for (p in panels) {
+            val a = (p.opt("area") as? Number)?.toInt() ?: continue
+            if (a < from || a > 5) continue
+            val bt = (p.opt("blockType") as? Number)?.toInt()
+            val done = isVisited(p)
+            if (bt == 6) {
+                relicTot[a] = (relicTot[a] ?: 0.0) + RELIC_NODE_S
+                if (!done) relicLeft[a] = (relicLeft[a] ?: 0.0) + RELIC_NODE_S
+            } else {
+                val w = nodeWeight(bt)
+                if (w <= 0.0) continue
+                otherTot[a] = (otherTot[a] ?: 0.0) + w
+                if (!done) otherLeft[a] = (otherLeft[a] ?: 0.0) + w
+            }
+        }
+        var exp = 0.0
+        var max = 0.0
+        var got = false
+        for (a in from..5) {
+            val sup = AREA_SUPPLY[a] ?: continue
+            val rTot = relicTot[a] ?: 0.0
+            val oTot = otherTot[a] ?: 0.0
+            if (rTot <= 0.0 && oTot <= 0.0) continue
+            got = true
+            exp += areaLeft(sup.exp, rTot, relicLeft[a] ?: 0.0, oTot, otherLeft[a] ?: 0.0)
+            max += areaLeft(sup.max, rTot, relicLeft[a] ?: 0.0, oTot, otherLeft[a] ?: 0.0)
+        }
+        return if (got) Supply(exp, max) else supplyOf(from)
+    }
+
+    /** 一区剩余供给：遗物段精确 + 其余段按权重摊（[supV] 用期望或上限那一份） */
+    private fun areaLeft(supV: Double, rTot: Double, rLeft: Double, oTot: Double, oLeft: Double): Double {
+        val relic = if (rTot > 0.0) rLeft else 0.0
+        // 遗物吃掉之后剩给事件/商店/战斗的那部分；遗物比整区还多时按 0 处理（夹具/异常图）
+        val rest = (supV - rTot).coerceAtLeast(0.0)
+        val other = if (oTot > 0.0) rest * (oLeft / oTot).coerceIn(0.0, 1.0) else 0.0
+        return relic + other
+    }
+
+    /** 该区还剩多少个遗物格（RELIC=6，日志/面板用来解释 Δ 是怎么来的） */
+    fun relicsLeft(panels: List<JSONObject>, fromArea: Int): Int {
+        val from = fromArea.coerceIn(1, 6)
+        return panels.count { p ->
+            val a = (p.opt("area") as? Number)?.toInt() ?: return@count false
+            a >= from && a <= 5 &&
+                (p.opt("blockType") as? Number)?.toInt() == 6 && !isVisited(p)
+        }
+    }
 
     // ── 判定 ─────────────────────────────────────────────────────────────────
 

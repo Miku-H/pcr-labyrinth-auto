@@ -425,6 +425,23 @@ object RerollSettings {
             .apply()
     }
 
+    /**
+     * ★2026-12-04（Step3）：**进区撤退**总开关，默认**关**。
+     *
+     * 开着时区 2/3/4/5 各查一次（[com.lmj.labyrinthauto.logic.MazeLoop] 的进区检查点）：
+     * 只读不点，判到「乐观 Δ 也不够」（`Verdict.DEAD`）才走 [com.lmj.labyrinthauto.logic.MazeRetreat]。
+     * 默认关是因为它会真撤退（作废本局），跟面板里的试算不是一回事。
+     */
+    fun loadScorePointOn(context: Context): Boolean =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE).getBoolean("scorePointOn", false)
+
+    fun saveScorePointOn(context: Context, on: Boolean) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean("scorePointOn", on)
+            .apply()
+    }
+
     // ── 子条件 2：按「遇到的事件 + 结果」判撤退（2026-11-03 用户需求，见 [EventRetreatRule]）──
     //   模式下拉框：无 / 断言模式 / 逻辑模式（逻辑模式见 [LogicRule]，节点结束时统一判定）。
     //   断言列表整份存成一段 JSON —— 条数不定（上限 30），拆成 N 个 key 反而难维护。

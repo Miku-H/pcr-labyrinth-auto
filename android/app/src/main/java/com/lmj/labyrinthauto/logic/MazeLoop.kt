@@ -376,6 +376,7 @@ object MazeLoop {
         manualTeamNodes.clear()
         stopReason = null                    // ★本局停手原因从头记（悬浮窗提示用）
         scoreChaseChecked = false            // ★凹分检测：每局重置（新局重新查一次）
+        scorePointChecked.clear()            // ★积分自检：进区检查点每局重新查（Step3）
         pendingEventRetreat = null            // ★条件 2：上局命中的断言不能带到本局
         saidLogicMode2 = false
         eventRuleTracker = EventRetreatRule.Tracker()   // ★条件 2：断言进度每局从头算
@@ -1367,6 +1368,8 @@ object MazeLoop {
                     if (runEndRequested) return
                     // ★条件 2：事件里命中断言 ⇒ 等这一刻（事件处理完、正准备前往下一节点，地图上有「撤退」按钮）再撤
                     if (pendingEventRetreat != null && doPendingEventRetreat(input)) return
+                    // ★Step3：进 2/3/4/5 区检查点（读一次角色/遗物 + 整图现算 Δ，判不够就撤）
+                    if (scorePointCheckOnEnter(input, st)) return
                     acted = handleMove(input, st, screenW, screenH)   // PC 6373~6458
                 }
             }
@@ -2086,6 +2089,9 @@ object MazeLoop {
 
     /** ★凹分模式：本局是否已经查过一次（每局只查一次，避免重复读数量/重复撤退） */
     private var scoreChaseChecked = false
+
+    /** ★积分自检（Step3）：本局已经查过进区检查点的区号（2/3/4/5 各一次，每局清空） */
+    private val scorePointChecked = HashSet<Int>()
 
     /**
      * ★凹分模式·条件 2：**已经命中断言、等回到地图再撤**（2026-11-03 用户需求）。
@@ -5507,6 +5513,72 @@ object MazeLoop {
 
     /** 上一次因为"地图被弹窗盖着"而没点节点的顶框名（同值只报一次，别刷屏） */
     private var moveBlockedTop: String = ""
+
+    /**
+     * ★Step3（2026-12-04）：**进区检查点** —— 进 2/3/4/5 区各判一次"这局还有没有机会"。
+     *
+     * 判定全在 [ScorePoint]（纯函数，单测钉过），这里只做三件事：读现场 → 判 → 不够就撤。
+     *
+     * | 事项 | 怎么做 | 为什么 |
+     * |---|---|---|
+     * | 什么时候查 | 回到地图（`statusType==0`）且 `area` 变了、2~5 区、本局没查过 | 换区动画结束时节点/遗物已到账，读到的就是**进区那一刻**的真值 |
+     * | 角色/遗物 | [labSnap]（和凹分检测同一套读法，件数=列表条数） | 口径只能有一份 |
+     * | Δ | [ScorePoint.supplyNow]（整图现算） | 比"进区查表"准：清掉的遗物格会真的从 Δ 里扣掉 |
+     * | 撤退条件 | 仅 `Verdict.DEAD`（期望不够、**乐观也不够**） | RISK 只是"偏紧"，撤了可能白扔一局 |
+     *
+     * 开关：[RerollSettings.loadScorePointOn]，**默认关**（它会真的作废本局）。
+     * 本局查过的区记在 [scorePointChecked]，每局清空；读失败也记（避免每轮重复 8s 阻塞读）。
+     *
+     * @return true = 已发起撤退（调用方 `return`，本轮不再移动）
+     */
+    private suspend fun scorePointCheckOnEnter(input: InputBackend, st: JSONObject): Boolean {
+        val area = (st.opt("area") as? Number)?.toInt() ?: return false
+        if (area < 2 || area > 5) return false
+        if (area in scorePointChecked) return false
+        val ctx = appCtx ?: return false
+        if (!RerollSettings.loadScorePointOn(ctx)) return false
+        scorePointChecked.add(area)
+
+        val snap = labSnap()
+        if (snap.units < 0 || snap.relics < 0) {
+            AppState.addLog("[!] 积分检查（进${area}区）：读不到数量（角色=${snap.units} 遗物=${snap.relics}）→ 本次不判")
+            return false
+        }
+        // 整图：优先用 Route 已经缓存的那份（进区时路线刚重算过，是新鲜的）；没有就直接读一次
+        val panels = Route.cachedPanels().ifEmpty {
+            val a = runCatching { AgentApi.labMap() }.getOrNull()?.optJSONArray("panels")
+            if (a == null) emptyList()
+            else (0 until a.length()).mapNotNull { a.opt(it) as? JSONObject }
+        }
+        val sup = ScorePoint.supplyNow(panels, area)
+        val table = ScorePoint.supplyOf(area)
+        val target = RerollSettings.loadScorePointTarget(ctx)
+        val diff = RerollSettings.loadConfig(ctx).difficulty.coerceIn(1, 5)
+        val j = ScorePoint.judge(area, snap.units, snap.relics, target, diff, sup.exp, sup.max)
+
+        val src = if (panels.isEmpty()) "查表（地图没读到）" else "整图现算"
+        AppState.addLog(
+            "[积分] 进${area}区：${j.summary}｜Δ来源=$src " +
+                "剩余遗物格=${ScorePoint.relicsLeft(panels, area)} " +
+                "（进区查表 ${fmt1(table.exp)}~${fmt1(table.max)}）",
+        )
+        if (j.verdict != ScorePoint.Verdict.DEAD) {
+            AppState.addLog("[积分] 进${area}区：${j.verdict.cn} → 继续走")
+            return false
+        }
+        return MazeRetreat.request(
+            input,
+            ctx,
+            MazeRetreat.Reason.SCORE_LOW,
+            "进${area}区 S=${j.sNow} 目标${target} P=+${j.pExp}（乐观也不够）",
+        )
+    }
+
+    /** 一位小数（日志用，和 [ScorePoint] 的 summary 同一写法；避免 java.text） */
+    private fun fmt1(v: Double): String {
+        val r = kotlin.math.round(v * 10) / 10.0
+        return if (r == r.toInt().toDouble()) r.toInt().toString() else String.format(java.util.Locale.ROOT, "%.1f", r)
+    }
 
     /**
      * PC 版 `maze_loop` 的**"移动"分支**（6373~6458）：`statusType==0` 时点地图上的目标节点前进。

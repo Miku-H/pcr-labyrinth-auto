@@ -45,11 +45,14 @@ import kotlin.math.roundToInt
 /**
  * **积分自检面板**（2026-12-04 用户：Step2 —— 判定内核 + 自动读/可手改的自检面板）。
  *
- * 这一步**只做"让人看"**：不接撤退、不改迷宫流程，随时打开随时用。
+ * Step2 时**只做"让人看"**；Step3 起底下多了一个「进区撤退」开关（默认关），打开后
+ * 由 `MazeLoop.scorePointCheckOnEnter` 在进 2/3/4/5 区时判一次、不够才撤 —— 面板本身仍然只**显示**，
+ * 不参与任何判定（开关只是把这个值写进 [RerollSettings]）。
  *  · 「读取」按钮直接从游戏读**区 / 角色数 / 遗物件数**（`labStatus.area`、`labUnits.unitIds`、
  *    `labOwnRelics.relics` 的条数 —— 和凹分检测同一套读法，见 `MazeLoop.labSnap`）；
  *  · 读不到（服务没起 / 不在迷宫里）也能用：三个滑块直接手拖；
- *  · 「剩余 Δ」默认按区查 [ScorePoint.SUPPLY]（10 局实测），要现算就打开自定义自己拖。
+ *  · 「剩余 Δ」默认按区查 [ScorePoint.supplyOf]（10 局实测），要现算就打开自定义自己拖
+ *    （真正跑起来时用的是 [ScorePoint.supplyNow] 的整图现算值）。
  *
  * 面板只做**显示**，所有算术都在 [ScorePoint]（纯函数，单测钉过）；这里连"±1 分"都不许自己算。
  */
@@ -70,6 +73,8 @@ fun ScorePointCard(context: Context) {
     var reading by remember { mutableStateOf(false) }
     var autoRead by remember { mutableStateOf(false) }
     var note by remember { mutableStateOf("还没读取：展开或点「读取」会从游戏读一次") }
+    // ★Step3：进区撤退开关（默认关 —— 它会真作废本局，和面板试算不是一回事）
+    var retreatOn by remember { mutableStateOf(RerollSettings.loadScorePointOn(context)) }
     val scope = rememberCoroutineScope()
     // 难度跟着「刷开局」页走（和凹分模式同一口径，两处各存一份只会打架）
     val diff = remember { RerollSettings.loadConfig(context).difficulty.coerceIn(1, 5) }
@@ -316,6 +321,29 @@ fun ScorePointCard(context: Context) {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
+
+                HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("进区撤退（2/3/4/5 区）", style = MaterialTheme.typography.bodyMedium)
+                        Text(
+                            "开着时每进一个区读一次角色/遗物、用整图现算剩余 Δ，" +
+                                "只有「上限 Δ 也不够」才真撤退（作废本局）；偏紧只记日志。" +
+                                "日志里会有「[积分] 进N区：…」一行，带 Δ 来源和剩余遗物格数。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = retreatOn,
+                        onCheckedChange = {
+                            retreatOn = it
+                            RerollSettings.saveScorePointOn(context, it)
+                            AppState.addLog(if (it) "积分撤退：开（进 2/3/4/5 区各判一次）" else "积分撤退：关")
+                        },
+                    )
+                }
             }
         }
     }

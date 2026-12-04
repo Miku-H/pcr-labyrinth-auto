@@ -121,4 +121,97 @@ class ScorePointTest {
         assertTrue(s.contains("需S=108"))
         assertTrue(s.contains("建议重开"))
     }
+
+    // ── Step3：从整图现算 Δ ────────────────────────────────────────────────
+
+    /** 一颗节点：类型 + 区 + 是否走过 */
+    private fun node(area: Int, type: Int, visited: Boolean = false) = org.json.JSONObject()
+        .put("area", area).put("blockType", type).put("isVisited", if (visited) 1 else 0)
+
+    /** 每区「1 个遗物格 + 1 个普通战」的合成图（够让两段都非空） */
+    private fun map1() = (1..5).flatMap { listOf(node(it, 6), node(it, 2)) }
+
+    /**
+     * **一致性**：整张图一个节点没走时，现算值必须等于「进区查表」的实测值 —— 否则摊法就是在自欺。
+     * 遗物段是实打实的 6 S/格，其余段按 `(该区供给 − 6×遗物格数)` 反解，所以进区那一刻必然对得上。
+     */
+    @Test
+    fun `现算供给在进区那一刻等于查表`() {
+        for (a in 1..5) {
+            val s = ScorePoint.supplyNow(map1(), a)
+            assertEquals("进 $a 区期望", ScorePoint.supplyOf(a).exp, s.exp, 1e-9)
+            assertEquals("进 $a 区上限", ScorePoint.supplyOf(a).max, s.max, 1e-9)
+        }
+    }
+
+    /** 走掉一颗遗物格 ⇒ 该区**精确**少 6 S（不是按节点数摊成小数） */
+    @Test
+    fun `清掉一个遗物格少6S`() {
+        val full = ScorePoint.supplyNow(map1(), 3).exp          // 71（进 3 区的查表值）
+        // 3 区那颗遗物格已走：3 区 = 28（只剩普通战那段）+ 4 区 12 + 5 区 25
+        val m2 = listOf(
+            node(3, 6, visited = true), node(3, 2),
+            node(4, 6), node(4, 2), node(5, 6), node(5, 2),
+        )
+        val s = ScorePoint.supplyNow(m2, 3).exp
+        assertEquals(28.0 + 12.0 + 25.0, s, 1e-9)
+        assertEquals(6.0, full - s, 1e-9)
+    }
+
+    /** 一区全清完 ⇒ 该区贡献 0，Δ 正好等于「进下一区」的查表值 */
+    @Test
+    fun `清完一个区等于进下一区`() {
+        val map = map1().map {
+            if ((it.opt("area") as Number).toInt() == 3) node(3, it.opt("blockType") as Int, visited = true) else it
+        }
+        val s = ScorePoint.supplyNow(map, 3)
+        assertEquals(ScorePoint.supplyOf(4).exp, s.exp, 1e-9)
+        assertEquals(ScorePoint.supplyOf(4).max, s.max, 1e-9)
+    }
+
+    /** 退化图（该区只有遗物格）⇒ 每颗仍按 6 S 算，不会因为"没有别的东西可摊"变成 0 */
+    @Test
+    fun `只有遗物格的区按每颗6S算`() {
+        val map = listOf(node(3, 6), node(3, 6, visited = true))
+        val s = ScorePoint.supplyNow(map, 3)
+        assertEquals(6.0, s.exp, 1e-9)
+        assertEquals(6.0, s.max, 1e-9)
+    }
+
+    /** 地图没读到（空）⇒ 退回查表，不猜 0 */
+    @Test
+    fun `地图为空时退回查表`() {
+        assertEquals(ScorePoint.supplyOf(3).exp, ScorePoint.supplyNow(emptyList(), 3).exp, 1e-9)
+    }
+
+    /** 图里只有更早的区（比如刚进 4 区但地图还是 3 区那份）⇒ 也退回查表 */
+    @Test
+    fun `图里没有当前区及之后时退回查表`() {
+        val map = listOf(node(1, 6), node(2, 6))
+        assertEquals(ScorePoint.supplyOf(4).exp, ScorePoint.supplyNow(map, 4).exp, 1e-9)
+    }
+
+    /** 已打完（6 区）⇒ 0 */
+    @Test
+    fun `打完没有剩余供给`() {
+        val s = ScorePoint.supplyNow(listOf(node(5, 6)), 6)
+        assertEquals(0.0, s.exp, 1e-9)
+        assertEquals(0.0, s.max, 1e-9)
+    }
+
+    /** 剩余遗物格数：只数「当前区及之后 + 类型 6 + 没走过」 */
+    @Test
+    fun `剩余遗物格只数当前区之后的未访问节点`() {
+        val map = listOf(
+            node(2, 6),                       // 更早的区，不算
+            node(3, 6),                       // 算
+            node(3, 6, visited = true),       // 走过，不算
+            node(4, 5),                       // 事件，不算
+            node(4, 6),                       // 算
+            node(5, 6),                       // 算
+        )
+        assertEquals(3, ScorePoint.relicsLeft(map, 3))
+        assertEquals(2, ScorePoint.relicsLeft(map, 4))
+        assertEquals(0, ScorePoint.relicsLeft(map, 6))
+    }
 }
