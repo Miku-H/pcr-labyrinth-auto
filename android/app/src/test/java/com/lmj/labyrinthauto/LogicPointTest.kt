@@ -48,8 +48,9 @@ class LogicPointTest {
         assertTrue("够分的局面不命中", e.fire(LogicRule.Ctx(2, noEvents, judge = pass)).isEmpty())
     }
 
+    // 注意：Kotlin 的反引号函数名不允许出现 < >（JVM 方法名限制），所以这里用文字描述
     @Test
-    fun `积分P<=0 表示够分`() {
+    fun `积分P 小于等于 0 表示够分`() {
         val e = engine(LogicRule.Variable.Points, LogicRule.Op.LE, 0)
         assertEquals(1, e.fire(LogicRule.Ctx(2, noEvents, judge = pass)).size)
         assertTrue(e.fire(LogicRule.Ctx(4, noEvents, judge = risk)).isEmpty())
