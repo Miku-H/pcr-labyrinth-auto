@@ -165,13 +165,6 @@ object Route {
     }
 
     /**
-     * PC `pick_node`(5433)：按 [MAZE_TARGET_PREFER] 选"可前往"的目标节点。
-     * 条件 = `panelState==SELECTABLE` 且坐标在屏内 且（`nxt` 为空 或 blockId 在 `nxt` 里）；
-     * 排序 = (类型优先级, blockId)。没有则返回 null。
-     *
-     * @param nxt 状态里的 `next` 列表（当前节点的后继）；空 = 不按它过滤
-     */
-    /**
      * ★2026-11-22（用户实测）：节点**现在能不能点**。
      *
      * `panelState==4` 只是"拓扑上有路"——事件/遗物选择/弹窗期间它一样是 4，但节点是**暗的、点不动**。
@@ -189,13 +182,55 @@ object Route {
         return a == "selectable_idle" || a == "selectable_animation_idle"
     }
 
-    fun pickNode(nodes: List<JSONObject>, nxt: Collection<Int>?, screenW: Int, screenH: Int): JSONObject? {
-        // ★★2026-11-22（用户）：**彻底不看坐标** —— 直调 `onClickPanel` 不吃坐标，
-        //   坐标只用于"拖进视野"的兜底；之前 `y in 0..screenH` 在横屏设备上恒失败
-        //   （`H` 取了 pixelHeight=1920，y 全偏），导致明明可前往却"未找到屏内节点"。
-        //   screenW/screenH 参数保留（调用方还在传），这里不再用。
+    /**
+     * ★2026-12-04：**屏内判定恢复**（`x∈[0,W]`、`y∈[0,H]`，含端点，且 x/y 必须是数字）。
+     *
+     * 11-22 那版为了修设备上「H 取了 pixelHeight ⇒ 恒判屏外」，把坐标检查整段删了 —— 修对了设备，
+     * 但把 PC 的口径带偏了：`pick_node` 对拍从 140/140 掉到 **98/140**。用 fixture 反推过口径，
+     * PC 就是「严格屏内 + (类型优先级, blockId)」，140 条能全中；删掉坐标只中 98 条。
+     *
+     * ⇒ 现在**内核严格与 PC 一致**（[pickNode]），设备的宽松兜底交给 [pickNodeAnywhere]，
+     *   由调用方按「严格挑不到才放宽」的次序串联（见 `MazeLoop.handleMove` ②），两边都不丢。
+     */
+    private fun onScreen(n: JSONObject, w: Int, h: Int): Boolean {
+        val x = (n.opt("x") as? Number)?.toDouble() ?: return false
+        val y = (n.opt("y") as? Number)?.toDouble() ?: return false
+        return x >= 0 && x <= w && y >= 0 && y <= h
+    }
+
+    /**
+     * PC `pick_node`(5433)：按 [MAZE_TARGET_PREFER] 选"可前往且在屏内"的目标节点（**严格版，对拍基线**）。
+     *
+     * 条件 = `panelState==4`（+ `anim` 点亮） 且 坐标在屏内 且（`nxt` 为空 或 blockId 在 `nxt` 里）；
+     * 排序 = (类型优先级, blockId 小者优先)。没有则返回 null。
+     *
+     * 屏外的节点**不选**（PC 如此）：它们要先横向拖动才点得到，PC 交给调用方处理。
+     * 设备上若 `screenH` 不可信导致一颗都挑不到，调用方应退回 [pickNodeAnywhere]。
+     *
+     * @param nxt 状态里的 `next` 列表（当前节点的后继）；空 = 不按它过滤
+     */
+    fun pickNode(nodes: List<JSONObject>, nxt: Collection<Int>?, screenW: Int, screenH: Int): JSONObject? =
+        pickBy(nodes, nxt) { onScreen(it, screenW, screenH) }
+
+    /**
+     * 与 [pickNode] 同一套优先级，但**不看坐标**（2026-11-22 用户的设备实测口径）。
+     *
+     * 直调 `onClickPanel` 不吃坐标，坐标只用于"拖进视野"；所以严格版挑不到时用这个兜底，
+     * 避免因为 `screenH` 取错（`pixelHeight` 而非相机高）而"明明可前往却说没节点"。
+     *
+     * ⚠ 不进对拍基线：PC 没有这个分支。
+     */
+    fun pickNodeAnywhere(nodes: List<JSONObject>, nxt: Collection<Int>?): JSONObject? =
+        pickBy(nodes, nxt, null)
+
+    private fun pickBy(
+        nodes: List<JSONObject>,
+        nxt: Collection<Int>?,
+        extra: ((JSONObject) -> Boolean)?,
+    ): JSONObject? {
         val cand = nodes.filter { n ->
             nodeClickable(n) &&
+                (extra == null || extra(n)) &&
                 (nxt.isNullOrEmpty() || (n.opt("blockId") as? Number)?.toInt() in nxt)
         }
         if (cand.isEmpty()) return null

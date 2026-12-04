@@ -5597,9 +5597,25 @@ object MazeLoop {
             }
         }
         // ② 兜底：无路线/偏离路线 → 按类型优先级挑
+        //   ★2026-12-04：内核恢复成 PC 的「严格屏内」口径（对拍 140/140），但设备上 `screenH` 可能
+        //     取自 pixelHeight（1920）而不是相机高 —— 那时严格版会一颗都挑不到。所以这里两段式：
+        //     先严格挑（挑到的必然点得到，不会被横向拖动绕），一颗没有才放宽到不看坐标。
         if (t == null) {
             t = Route.pickNode(nodes, nxt, screenW, screenH)
-            if (t != null) rt = "（偏离路线）"
+            if (t != null) {
+                rt = "（偏离路线）"
+            } else {
+                t = Route.pickNodeAnywhere(nodes, nxt)
+                if (t != null) {
+                    rt = "（偏离路线·屏外兜底）"
+                    val bx = (t.opt("x") as? Number)?.toInt()
+                    val by = (t.opt("y") as? Number)?.toInt()
+                    AppState.addLog(
+                        "[!] 屏内没有可选节点（屏 $screenW×$screenH）→ 放宽坐标挑 B" +
+                            "${(t.opt("blockId") as? Number)?.toInt() ?: -1}（x=$bx y=$by）",
+                    )
+                }
+            }
         }
         if (t != null) {
             dragCount = 0

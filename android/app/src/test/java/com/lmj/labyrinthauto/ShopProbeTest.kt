@@ -44,8 +44,12 @@ class ShopProbeTest {
             .put("items", arr).put("slots", JSONArray())
     }
 
+    /** 最近一次 [run] 用的 plan（断言失败时把 DP 决策简报带进报错，省一轮排查） */
+    private var lastPlan: ShopPlan? = null
+
     private fun run(title: String, sh: JSONObject, sb: StringBuilder): List<JSONObject> {
         val plan = ShopPlan(tables, dp = dp)
+        lastPlan = plan
         val (picked, desc) = plan.shopPlan(3, sh, done = 0)
         sb.append("=== $title ===\n")
         sb.append("dpEnabled(3)=${plan.dpEnabled(3)}\n")
@@ -72,8 +76,12 @@ class ShopProbeTest {
             31000999L to 780, 31000999L to 780, 31000999L to 780,
         ), sb)
         val ids1 = p1.map { it.optLong("rewardId") }.toSet()
-        assertTrue("1★×3 应该全买", ids1.containsAll(listOf(11001L, 11002L, 11003L)))
-        assertTrue("很划算的货架不能只买一两件", p1.size >= 5)
+        // ★2026-12-04：断言文案里带上"到底买了什么"——这条 11-10 之后一直红，但报错只有一句
+        //   "不能只买一两件"，看不出是 DP 决策变了还是货架/价值表变了。诊断信息直接塞进 message。
+        val got1 = p1.joinToString(", ") { "${it.optLong("rewardId")}@${it.opt("price")}" }
+        val why = lastPlan?.dpBrief() ?: "-"
+        assertTrue("1★×3 应该全买（实际买: $got1）｜DP: $why", ids1.containsAll(listOf(11001L, 11002L, 11003L)))
+        assertTrue("很划算的货架不能只买一两件（实际买 ${p1.size} 件: $got1）｜DP: $why", p1.size >= 5)
 
         // ② 全是 3★ ⇒ 只买 3 件印记（3★ 不买）
         val p2 = run("3层：全 3★", shelf(
