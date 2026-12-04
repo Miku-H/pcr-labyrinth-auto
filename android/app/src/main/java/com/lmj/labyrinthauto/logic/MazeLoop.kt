@@ -376,10 +376,6 @@ object MazeLoop {
         manualTeamNodes.clear()
         stopReason = null                    // ★本局停手原因从头记（悬浮窗提示用）
         scoreChaseChecked = false            // ★凹分检测：每局重置（新局重新查一次）
-        scorePointChecked.clear()            // ★积分自检：进区检查点每局重新查（Step3）
-        judgeCache = null                    // ★Step4：规则「积分P」的局面缓存每局重读
-        judgeCacheKey = null
-        saidJudgeNull = false                 // ★Step4：积分P 读不到局面的告警每局重新报一次
         pendingEventRetreat = null            // ★条件 2：上局命中的断言不能带到本局
         saidLogicMode2 = false
         eventRuleTracker = EventRetreatRule.Tracker()   // ★条件 2：断言进度每局从头算
@@ -1371,8 +1367,6 @@ object MazeLoop {
                     if (runEndRequested) return
                     // ★条件 2：事件里命中断言 ⇒ 等这一刻（事件处理完、正准备前往下一节点，地图上有「撤退」按钮）再撤
                     if (pendingEventRetreat != null && doPendingEventRetreat(input)) return
-                    // ★Step3 进区检查点：**不能在这里新增挂起点**（见 [judgeCache] 的 VerifyError 说明），
-                    //   已下沉到 handleMove 内部（它本来就是 suspend）。
                     acted = handleMove(input, st, screenW, screenH)   // PC 6373~6458
                 }
             }
@@ -2092,34 +2086,6 @@ object MazeLoop {
 
     /** ★凹分模式：本局是否已经查过一次（每局只查一次，避免重复读数量/重复撤退） */
     private var scoreChaseChecked = false
-
-    /** ★积分自检（Step3）：本局已经查过进区检查点的区号（2/3/4/5 各一次，每局清空） */
-    private val scorePointChecked = HashSet<Int>()
-
-    /**
-     * ★2026-12-04（VerifyError 修复）：**当前局面判定缓存**，由 [handleMove] 每轮刷新。
-     *
-     * 为什么要有这层：读角色/遗物件数（[labSnap]）与整图摊算是 suspend 调用，而
-     * `logicFireCore` **必须保持非 suspend** —— 一改成 suspend，`MazeLoop.run()` 这个巨型
-     * 状态机就多一个挂起点，D8 分配的寄存器从 255 出头涨到 279，ART 校验直接拒绝整个类：
-     * ```
-     * VerifyError: Verifier rejected class MazeLoop: runBody(...) failed to verify:
-     * [0x338C] register v279 has type Reference: java.util.HashSet but expected Boolean
-     * ```
-     * 表现是点「一键黎明界」0.3 秒后 `运行异常，本轮中止`，比刷开局代码本身的问题严重得多。
-     *
-     * ⇒ 口径：**读的局面动作全部收敛到 [handleMove]（本来就是 suspend）**，
-     *   规则判定只读这里缓存出来的结果。代价是规则里的「积分P」用的是**上一次回地图**时的局面
-     *   （同一节点内一致；跨节点会落后一格）。要精确到"进区那一刻"的判定，用「进区撤退」开关
-     *   （[scorePointCheckOnEnter] 自己现读，不受这层缓存影响）。
-     */
-    private var judgeCache: ScorePoint.Judge? = null
-
-    /** [judgeCache] 是按哪个节点算的（`"area:blockId"`）—— 同节点不重复读局面 */
-    private var judgeCacheKey: String? = null
-
-    /** 规则里写了「积分P」但这次读不到局面 —— 只报一次，别每节点刷屏 */
-    private var saidJudgeNull = false
 
     /**
      * ★凹分模式·条件 2：**已经命中断言、等回到地图再撤**（2026-11-03 用户需求）。
@@ -3509,15 +3475,7 @@ object MazeLoop {
      */
     private fun logicFireCore(area: Int, nodeKey: String, exEnemy: Int): List<LogicRule.Fired> {
         logicFiredNode = nodeKey
-        // ★Step4：只有规则里真的写了「积分 P」才去用局面；局面由 [handleMove] 每轮刷进 [judgeCache]
-        //   （读角色/遗物要 2 次 RPC，必须 suspend —— 这里保持**非 suspend**，见文件头 2026-12-04 VerifyError 说明）。
-        //   读不到就是 null ⇒ 带 P 的原子本次不成立（宁可不动，也不在不知道分数时乱撤）。
-        val judge = if (!logicEngine.usesPoints) null else judgeCache
-        if (logicEngine.usesPoints && judge == null && !saidJudgeNull) {
-            saidJudgeNull = true
-            AppState.addLog("[!] 规则里有「积分P」，但这次读不到局面（角色/遗物）→ 该条件本次不成立")
-        }
-        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy, judge))
+        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy))
         nodeEventFacts.clear()
         if (logicEnterId > 0L && appCtx != null) {
             LogicTokenStore.save(appCtx!!, logicEnterId, logicEngine.tokens, logicFiredNode ?: "")
@@ -5551,122 +5509,6 @@ object MazeLoop {
     private var moveBlockedTop: String = ""
 
     /**
-     * ★Step3（2026-12-04）：**进区检查点** —— 进 2/3/4/5 区各判一次"这局还有没有机会"。
-     *
-     * 判定全在 [ScorePoint]（纯函数，单测钉过），这里只做三件事：读现场 → 判 → 不够就撤。
-     *
-     * | 事项 | 怎么做 | 为什么 |
-     * |---|---|---|
-     * | 什么时候查 | 回到地图（`statusType==0`）且 `area` 变了、2~5 区、本局没查过 | 换区动画结束时节点/遗物已到账，读到的就是**进区那一刻**的真值 |
-     * | 角色/遗物 | [labSnap]（和凹分检测同一套读法，件数=列表条数） | 口径只能有一份 |
-     * | Δ | [ScorePoint.supplyNow]（整图现算） | 比"进区查表"准：清掉的遗物格会真的从 Δ 里扣掉 |
-     * | 撤退条件 | 仅 `Verdict.DEAD`（期望不够、**乐观也不够**） | RISK 只是"偏紧"，撤了可能白扔一局 |
-     *
-     * 开关：[RerollSettings.loadScorePointOn]，**默认关**（它会真的作废本局）。
-     * 本局查过的区记在 [scorePointChecked]，每局清空；读失败也记（避免每轮重复 8s 阻塞读）。
-     *
-     * @return true = 已发起撤退（调用方 `return`，本轮不再移动）
-     */
-    /**
-     * 整张地图的节点列表：优先用 [Route] 已经缓存的那份（进区/重算路线时更新，是新鲜的），
-     * 没有就直接读一次 `labMap`。
-     */
-    private suspend fun mapPanels(): List<JSONObject> = Route.cachedPanels().ifEmpty {
-        val a = runCatching { AgentApi.labMap() }.getOrNull()?.optJSONArray("panels")
-        if (a == null) emptyList() else (0 until a.length()).mapNotNull { a.opt(it) as? JSONObject }
-    }
-
-    /**
-     * 现算一次积分判定：角色/遗物件数（[labSnap]）+ 整图剩余供给（[ScorePoint.supplyNow]）+ 目标分/难度。
-     * 读不到数量（-1）⇒ 返回 null，调用方按"没有局面"处理。
-     *
-     * Step3 的进区检查点与 Step4 的逻辑规则「积分 P」共用这一条路径，口径不会分叉。
-     */
-    private suspend fun scoreJudgeNow(area: Int): ScorePoint.Judge? {
-        val ctx = appCtx ?: return null
-        val snap = labSnap()
-        if (snap.units < 0 || snap.relics < 0) return null
-        val sup = ScorePoint.supplyNow(mapPanels(), area)
-        val target = RerollSettings.loadScorePointTarget(ctx)
-        val diff = RerollSettings.loadConfig(ctx).difficulty.coerceIn(1, 5)
-        return ScorePoint.judge(area, snap.units, snap.relics, target, diff, sup.exp, sup.max)
-    }
-
-    /**
-     * ★2026-12-04：回到地图时的**一站式积分动作** —— 先按节点刷新局面缓存，再走进区检查点。
-     *
-     * 为什么单独成函数：`MazeLoop.run()` / `handleMove` 都是巨型 suspend 方法，**多一个内联挂起点
-     * 就会让 D8 的寄存器分配超出 255 并触发 ART VerifyError**（原话见 [judgeCache]）。
-     * 收敛成"一个函数、一个挂起点"，改动对状态机的增量最小。
-     *
-     * @return true = 已发起撤退（调用方本轮不再移动）
-     */
-    private suspend fun scorePointTick(input: InputBackend, st: JSONObject): Boolean {
-        val area = (st.opt("area") as? Number)?.toInt() ?: 0
-        if (area <= 0) return false
-        val ctx = appCtx ?: return false
-        // 规则「积分P」与进区检查共用一个缓存：按 "area:blockId" 去重，每节点只读一次局面
-        // （读角色/遗物是 2 次 RPC，不能每 250ms 的轮询都来一遍）
-        val key = "$area:" + st.optString("blockId", "")
-        val needJudge = logicEngine.usesPoints || RerollSettings.loadScorePointOn(ctx)
-        if (needJudge && key != judgeCacheKey) {
-            judgeCacheKey = key
-            judgeCache = runCatching { scoreJudgeNow(area) }.getOrNull()
-        }
-        return scorePointCheckOnEnter(input, st)
-    }
-
-    private suspend fun scorePointCheckOnEnter(input: InputBackend, st: JSONObject): Boolean {
-        val area = (st.opt("area") as? Number)?.toInt() ?: return false
-        if (area < 2 || area > 5) return false
-        if (area in scorePointChecked) return false
-        val ctx = appCtx ?: return false
-        if (!RerollSettings.loadScorePointOn(ctx)) return false
-        scorePointChecked.add(area)
-
-        // ★[scorePointTick] 刚按本节点刷过 ⇒ 直接用，别再把角色/遗物读一遍
-        val key = "$area:" + st.optString("blockId", "")
-        val cached = judgeCache?.takeIf { judgeCacheKey == key }
-        // 整图：优先用 Route 已经缓存的那份（进区时路线刚重算过，是新鲜的）；没有就直接读一次
-        val panels = mapPanels()
-        val table = ScorePoint.supplyOf(area)
-        val target = RerollSettings.loadScorePointTarget(ctx)
-        val j = cached ?: run {
-            val snap = labSnap()
-            if (snap.units < 0 || snap.relics < 0) {
-                AppState.addLog("[!] 积分检查（进${area}区）：读不到数量（角色=${snap.units} 遗物=${snap.relics}）→ 本次不判")
-                return false
-            }
-            val sup = ScorePoint.supplyNow(panels, area)
-            val diff = RerollSettings.loadConfig(ctx).difficulty.coerceIn(1, 5)
-            ScorePoint.judge(area, snap.units, snap.relics, target, diff, sup.exp, sup.max)
-        }
-
-        val src = if (panels.isEmpty()) "查表（地图没读到）" else "整图现算"
-        AppState.addLog(
-            "[积分] 进${area}区：${j.summary}｜Δ来源=$src " +
-                "剩余遗物格=${ScorePoint.relicsLeft(panels, area)} " +
-                "（进区查表 ${fmt1(table.exp)}~${fmt1(table.max)}）",
-        )
-        if (j.verdict != ScorePoint.Verdict.DEAD) {
-            AppState.addLog("[积分] 进${area}区：${j.verdict.cn} → 继续走")
-            return false
-        }
-        return MazeRetreat.request(
-            input,
-            ctx,
-            MazeRetreat.Reason.SCORE_LOW,
-            "进${area}区 S=${j.sNow} 目标${target} P=+${j.pExp}（乐观也不够）",
-        )
-    }
-
-    /** 一位小数（日志用，和 [ScorePoint] 的 summary 同一写法；避免 java.text） */
-    private fun fmt1(v: Double): String {
-        val r = kotlin.math.round(v * 10) / 10.0
-        return if (r == r.toInt().toDouble()) r.toInt().toString() else String.format(java.util.Locale.ROOT, "%.1f", r)
-    }
-
-    /**
      * PC 版 `maze_loop` 的**"移动"分支**（6373~6458）：`statusType==0` 时点地图上的目标节点前进。
      *
      *   ① 优先按**预计算路线**走：取路线里"当前节点的下一站"（这就是"局内按路线前进"）；
@@ -5694,9 +5536,6 @@ object MazeLoop {
             return true
         }
         moveBlockedTop = ""
-        // ★2026-12-04（Step3/Step4 收口）：读局面 / 进区检查**只留这一个挂起点**，
-        //   具体逻辑在 [scorePointTick] 里（别把挂起点摊在 handleMove 这种巨型方法里，见 [judgeCache]）。
-        if (scorePointTick(input, st)) return true
         logMapSignals(st)                                  // ★诊断：回地图后每 250ms 打一行信号
         // ★★2026-11-20（用户）：**换区滑场 / 角色移动动画在跑 ⇒ 现在点节点只会被吞**（还会排多个确认框）。
         //   直接读 `ViewLabyrinthMap` 的协程句柄（`labMapBusy`，几 ms）⇒ 动画期间这一轮不点。
