@@ -1,0 +1,80 @@
+# 编译验证（2026-12-04 用户：「编译在 git 是否可以完成」→ 路线 A）
+#
+# 干什么：push 到 master 时在 GitHub 的机器上跑 **单测 + 打 debug 包**，产物挂到
+# Actions 页面的 artifact 里，可以下载后直接装 MuMu。本地不需要装 JDK/SDK。
+#
+# 为什么不用签名：debug 包用 runner 自带的 debug keystore；`keystore.properties` /
+# `gitee.properties` 都不在库里（已 gitignore），app/build.gradle.kts 读不到时只是
+# 跳过发布签名与反馈令牌，不影响 assembleDebug 和单测 ⇒ **这里不需要任何 Secrets**。
+#
+# 编译参数必须对得上本机（见 android/app/build.gradle.kts）：
+#   JDK 17（AGP 8.5.2 / kotlin jvmTarget=17）、compileSdk 35 → platforms;android-35、
+#   Gradle 8.7 由 wrapper 自己下（wrapper jar 已入库）。
+name: android
+
+on:
+  push:
+    branches: [ master ]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
+  # 手动触发：Actions 页面 → 这个 workflow → Run workflow
+  workflow_dispatch:
+
+# 同一个分支只留最新一次，避免连续 push 排队把额度耗光
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Android SDK（cmdline-tools + 许可）
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "platform-tools platforms;android-35 build-tools;35.0.0"
+
+      # Gradle 与依赖缓存：首次 4~8 分钟，之后 2~3 分钟
+      - name: Gradle 缓存
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-${{ runner.os }}-
+
+      # gradlew 在库里没有执行位（100644），Linux 上必须先 chmod
+      - name: 单测
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
+
+      - name: 打 debug 包
+        working-directory: android
+        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
+
+      # 失败也要把单测报告和日志捞出来，否则只能看到"红叉"
+      - name: 上传产物（APK + 单测报告）
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-debug
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/reports/tests/**
+          if-no-files-found: warn
+          retention-days: 14
