@@ -5513,10 +5513,9 @@ object MazeLoop {
             if (scoreChaseChecked5F) return false
         }
         val ctx = appCtx ?: return false
-        // ★开关判断放在置位之前：凹分关着时**连"本局查过了"的痕迹都不留**，
+        // ★总开关判断放在置位之前：凹分关着时**连"本局查过了"的痕迹都不留**，
         //   整条链路一点状态都不改（用户 2026-11-02："可以确定关闭时所有规则都不生效吧"）
         if (!RerollSettings.loadScoreChaseOn(ctx)) return false
-        if (!RerollSettings.loadScoreChaseRetreatOn(ctx)) return false
         if (area == 3) scoreChaseChecked3F = true else scoreChaseChecked5F = true
 
         val units = AgentApi.labUnits()
@@ -5533,6 +5532,16 @@ object MazeLoop {
         val s = unitCount + 2 * relicCount
         // 先落缓存：逻辑规则里的「当前S」当轮就能用，两处一定是同一个数
         chaseS = s
+
+        // ★条件 1 的开关只决定"要不要按这个 S 自动撤"；S 本身**照样算、照样记**
+        //   —— 否则用户在逻辑模式里写「当前S < 108 → 撤退」时会永远拿不到值（永远不成立）。
+        if (!RerollSettings.loadScoreChaseRetreatOn(ctx)) {
+            AppState.addLog(
+                "凹分检测（${area}层商店后）：角色 $unitCount + 2×遗物 $relicCount = S $s" +
+                    " → 条件 1 已关闭（不自动撤），该值已记给逻辑规则的「当前S」",
+            )
+            return false
+        }
 
         if (area == 3) {
             val line = RerollSettings.loadScoreChaseS(ctx)
