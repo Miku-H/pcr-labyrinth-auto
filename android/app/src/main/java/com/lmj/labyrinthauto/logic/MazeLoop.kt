@@ -1375,15 +1375,22 @@ object MazeLoop {
                     //   否则规则要等到打完 Boss 回地图才看得到值（那时已经晚了）。
                     val bkNow = (st.opt("blockId") as? Number)?.toInt() ?: -1
                     val nextNow = intListOf(st, "next")
-                    if (bkNow == NODE_SHOP_3F && NODE_BOSS_3F in nextNow && scoreChaseCheck(input, 3)) return
-                    if (bkNow == NODE_SHOP_5F && NODE_BOSS_5F in nextNow && scoreChaseCheck(input, 5)) return
-                    // ★逻辑模式（2026-11-18）：节点结束时统一 fire 一次（在此之后才考虑撤退/移动）
-                    logicRuleFire(st)
-                    // ★凹分「停止运行」：命中即不再操作（不撤退、不移动），立刻退出迷宫流程
-                    if (runEndRequested) return
-                    // ★条件 2：事件里命中断言 ⇒ 等这一刻（事件处理完、正准备前往下一节点，地图上有「撤退」按钮）再撤
-                    if (pendingEventRetreat != null && doPendingEventRetreat(input)) return
-                    acted = handleMove(input, st, screenW, screenH)   // PC 6373~6458
+                    val chaseHit =
+                        (bkNow == NODE_SHOP_3F && NODE_BOSS_3F in nextNow && scoreChaseCheck(input, 3)) ||
+                            (bkNow == NODE_SHOP_5F && NODE_BOSS_5F in nextNow && scoreChaseCheck(input, 5))
+                    // ★命中撤退 ⇒ 本轮不再 fire/移动，让主循环末尾那条 `retreatRequested` 统一收尾
+                    //   （与原来"在 handleMove 里 return true"走的是同一条路，日志也不会漏）
+                    if (chaseHit) {
+                        acted = true
+                    } else {
+                        // ★逻辑模式（2026-11-18）：节点结束时统一 fire 一次（在此之后才考虑撤退/移动）
+                        logicRuleFire(st)
+                        // ★凹分「停止运行」：命中即不再操作（不撤退、不移动），立刻退出迷宫流程
+                        if (runEndRequested) return
+                        // ★条件 2：事件里命中断言 ⇒ 等这一刻（事件处理完、正准备前往下一节点，地图上有「撤退」按钮）再撤
+                        if (pendingEventRetreat != null && doPendingEventRetreat(input)) return
+                        acted = handleMove(input, st, screenW, screenH)   // PC 6373~6458
+                    }
                 }
             }
             if (acted) idle = 0 else idle++
