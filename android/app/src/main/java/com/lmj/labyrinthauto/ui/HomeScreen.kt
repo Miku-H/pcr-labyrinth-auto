@@ -1260,8 +1260,12 @@ private fun ScoreChaseCard(context: Context) {
                             RerollSettings.SCORE_BASE_STEP - 1,
                     )
                     // ── ★3 层提前判（2026-12-05 用户：S 口径，可在凹分模块里手输）──
+                    //   ★为什么不用 Slider：实测（2026-12-05 15:35）Slider 在首次布局时会误触发
+                    //   onValueChange（steps 密集到 1 时尤其明显）⇒ 阈值被自己写成 60，而界面
+                    //   还停在另一个值上。这种"看着是 108、存的是 60"的错位会直接毁掉整轮判定，
+                    //   所以这里改成**直接手输**（也正好是用户要的"S 值可以手动输入"）。
                     HorizontalDivider(Modifier.padding(vertical = 2.dp))
-                    Row(verticalAlignment = Alignment.Bottom) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("3 层商店后提前判（S）", style = MaterialTheme.typography.bodyMedium)
                             Text(
@@ -1270,25 +1274,17 @@ private fun ScoreChaseCard(context: Context) {
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        Text(
-                            "S $sVal",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Text("S <", style = MaterialTheme.typography.labelSmall)
+                        Spacer(Modifier.width(4.dp))
+                        // tinyNumField 自带 draft：编辑中显示你敲的串，失焦才回填 value，
+                        // 所以这里直接 coerce 落盘也不会把「108」打断成「60」
+                        tinyNumField(value = sVal) { n ->
+                            sVal = n.coerceIn(RerollSettings.SCORE_CHASE_S_MIN, RerollSettings.SCORE_CHASE_S_MAX)
+                            RerollSettings.saveScoreChaseS(context, sVal)
+                        }
+                        Spacer(Modifier.width(4.dp))
+                        Text("就撤退", style = MaterialTheme.typography.labelSmall)
                     }
-                    Slider(
-                        value = sVal.toFloat(),
-                        onValueChange = {
-                            sVal = it.roundToInt().coerceIn(
-                                RerollSettings.SCORE_CHASE_S_MIN,
-                                RerollSettings.SCORE_CHASE_S_MAX,
-                            )
-                        },
-                        onValueChangeFinished = { RerollSettings.saveScoreChaseS(context, sVal) },
-                        valueRange = RerollSettings.SCORE_CHASE_S_MIN.toFloat()..
-                            RerollSettings.SCORE_CHASE_S_MAX.toFloat(),
-                        steps = RerollSettings.SCORE_CHASE_S_MAX - RerollSettings.SCORE_CHASE_S_MIN - 1,
-                    )
                     Text(
                         "参考：S $sVal ≈ 基础分 ${RerollSettings.baseScoreOfS(sVal)}" +
                             " → 难度 $diff 结算 ${fmtScore(RerollSettings.scoreThreshold(diff, RerollSettings.baseScoreOfS(sVal)))}",
