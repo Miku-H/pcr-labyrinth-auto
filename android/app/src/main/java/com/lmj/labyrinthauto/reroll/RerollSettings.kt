@@ -388,12 +388,22 @@ object RerollSettings {
     //   为什么换口径：基础分 23000~27000 这串数在游戏里看不到，用户没法核对；而 S 就是
     //   「角色数 + 2×遗物数」，打的时候自己数一下就知道。两者是同一个量的两种写法：
     //       基础分 = 15200 + 100×S
-    //   阈值默认 108 = 难度 5 的 52,000 档（103/108/113 ↔ 51k/52k/53k）。
+    //
+    // ★★3 层的 S 量级和 5 层完全不是一回事（2026-12-05 用户："3 层也不可能达到 108 的 S"）：
+    //   实测 10 局（limingjie_dp/区间供给_实测10局.csv）中位数：
+    //       进 3 区 S=32 ｜ 进 4 区 S=66（≈ 3 层商店后）｜ 进 5 区 S=78 ｜ 终局 S=103.5
+    //   ⇒ 3 层商店后 S 正常就是 **50~70**，把 5 层的目标 108 拿来当 3 层阈值 = 每局必撤。
+    //   「3 层 → 终局」中位增量 37，所以 3 层阈值 **70 ≈ 终局 107**（52k 档要终局 108）。
 
-    /** S 阈值下限/上限/默认（60~160 覆盖 30k~36k 基础分，够用且滑块一格=1 好调） */
-    const val SCORE_CHASE_S_MIN = 60
-    const val SCORE_CHASE_S_MAX = 160
-    const val SCORE_CHASE_S_DEFAULT = 108
+    /** 3 层阈值滑块/输入范围（40~110 覆盖实测 50~70 的全部波动，往上一档还能当"卡终局 115"用） */
+    const val SCORE_CHASE_S_MIN = 40
+    const val SCORE_CHASE_S_MAX = 110
+
+    /** 3 层阈值默认 70 —— 对应终局 S≈107（实测中位增量 37），也就是 52k 那一档 */
+    const val SCORE_CHASE_S_DEFAULT = 70
+
+    /** 3 层商店后 → 终局的 S 增量（实测 10 局中位 37；只用于界面上的"折算终局"提示） */
+    const val SCORE_CHASE_S_REMAIN = 37
 
     fun loadScoreChaseS(context: Context): Int =
         context.getSharedPreferences(PREF, Context.MODE_PRIVATE)

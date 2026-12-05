@@ -82,31 +82,44 @@ class ScoreChaseTest {
     }
 
     @Test
-    fun `S 阈值默认 108，正是难度5的 52k 档`() {
-        // 103/108/113 ↔ 51k/52k/53k（难度 5 倍率 2.0）
-        assertEquals(108, RerollSettings.SCORE_CHASE_S_DEFAULT)
+    fun `3 层阈值默认 70，折算终局约 107`() {
+        // ★108 是 5 层的目标，3 层根本到不了（实测 10 局：进 4 区 S 中位只有 66）
+        assertEquals(70, RerollSettings.SCORE_CHASE_S_DEFAULT)
+        // 「3 层 → 终局」中位增量 37 ⇒ 3 层 70 折算终局 107（52k 档要 108，差一点点）
+        assertEquals(107, RerollSettings.SCORE_CHASE_S_DEFAULT + RerollSettings.SCORE_CHASE_S_REMAIN)
+        // 范围必须装得下实测波动（50~70），且不能把 108 这种 5 层目标混进来
+        assertTrue(RerollSettings.SCORE_CHASE_S_MIN <= 50)
+        assertTrue(RerollSettings.SCORE_CHASE_S_MAX >= 70)
+    }
+
+    @Test
+    fun `S 与 5 层结算分仍是同一套换算`() {
+        // 103/108/113 ↔ 51k/52k/53k（难度 5 倍率 2.0）—— 5 层检查点用的还是这套
         assertEquals(52_000, RerollSettings.scoreThreshold(5, RerollSettings.baseScoreOfS(108)))
     }
 
     @Test
     fun `当前S 变量：低于阈值命中撤退`() {
         val rule = LogicRule.Rule(
-            a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 108),
+            a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 70),
             act = LogicRule.Act.Retreat,
         )
         val eng = LogicRule.Engine(listOf(rule))
-        val hit = eng.fire(LogicRule.Ctx(3, emptyList(), s = 101))
+        // 真机实测值（2026-12-05 15:50 那局 3 层商店后：26 角色 + 14 遗物）
+        val hit = eng.fire(LogicRule.Ctx(3, emptyList(), s = 54))
         assertEquals(1, hit.size)
         assertTrue(hit[0].act is LogicRule.Act.Retreat)
         // 正好等于阈值 ⇒ 够分，不命中
-        assertTrue(eng.fire(LogicRule.Ctx(3, emptyList(), s = 108)).isEmpty())
-        assertTrue(eng.fire(LogicRule.Ctx(3, emptyList(), s = 120)).isEmpty())
+        assertTrue(eng.fire(LogicRule.Ctx(3, emptyList(), s = 70)).isEmpty())
+        // 实测中位 66（3 层）仍低于 70 ⇒ 应当命中
+        assertFalse(eng.fire(LogicRule.Ctx(3, emptyList(), s = 66)).isEmpty())
+        assertTrue(eng.fire(LogicRule.Ctx(3, emptyList(), s = 80)).isEmpty())
     }
 
     @Test
     fun `当前S 变量：本局还没算过时一律不成立`() {
         val rule = LogicRule.Rule(
-            a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 108),
+            a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 70),
         )
         val eng = LogicRule.Engine(listOf(rule))
         // s = null（没到 3 层商店）⇒ 不猜、不乱撤
@@ -117,7 +130,7 @@ class ScoreChaseTest {
     fun `当前S 变量：编解码往返`() {
         val rules = listOf(
             LogicRule.Rule(
-                a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 108),
+                a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 70),
                 combine = LogicRule.Combine.AND,
                 b = LogicRule.Atom.CompareAtom(LogicRule.Variable.Area, LogicRule.Op.GE, 3),
                 act = LogicRule.Act.RunEnd,
@@ -128,16 +141,16 @@ class ScoreChaseTest {
         val a = back[0].a as LogicRule.Atom.CompareAtom
         assertTrue(a.v is LogicRule.Variable.S)
         assertEquals(LogicRule.Op.LT, a.op)
-        assertEquals(108, a.n)
+        assertEquals(70, a.n)
         assertTrue(back[0].act is LogicRule.Act.RunEnd)
         // 文案要能认出来
-        assertEquals("当前S < 108", LogicRule.atomText(back[0].a))
+        assertEquals("当前S < 70", LogicRule.atomText(back[0].a))
     }
 
     @Test
     fun `当前S 不触发读局面（usesPoints 仍只认积分P）`() {
         val e = LogicRule.Engine(
-            listOf(LogicRule.Rule(a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 108))),
+            listOf(LogicRule.Rule(a = LogicRule.Atom.CompareAtom(LogicRule.Variable.S, LogicRule.Op.LT, 70))),
         )
         // S 走的是凹分检测那一次读到的缓存值 ⇒ 不需要额外读角色/遗物
         assertFalse(e.usesPoints)

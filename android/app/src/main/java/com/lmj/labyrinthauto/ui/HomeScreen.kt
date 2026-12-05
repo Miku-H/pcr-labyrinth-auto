@@ -1269,7 +1269,8 @@ private fun ScoreChaseCard(context: Context) {
                         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                             Text("3 层商店后提前判（S）", style = MaterialTheme.typography.bodyMedium)
                             Text(
-                                "S = 角色数 + 2×遗物数。S < $sVal 就撤退重开（省掉后两层半的路）",
+                                "S = 角色数 + 2×遗物数（这是 3 层量级，不是 5 层的 108）。" +
+                                    "S < $sVal 就撤退重开，省掉后两层半的路",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
@@ -1286,8 +1287,8 @@ private fun ScoreChaseCard(context: Context) {
                         Text("就撤退", style = MaterialTheme.typography.labelSmall)
                     }
                     Text(
-                        "参考：S $sVal ≈ 基础分 ${RerollSettings.baseScoreOfS(sVal)}" +
-                            " → 难度 $diff 结算 ${fmtScore(RerollSettings.scoreThreshold(diff, RerollSettings.baseScoreOfS(sVal)))}",
+                        "参考：3 层 S 正常 50~70（实测中位 66）；每 +37 ≈ 终局 S，" +
+                            "阈值 $sVal ≈ 终局 ${sVal + RerollSettings.SCORE_CHASE_S_REMAIN}（终局 108 才够 52k）",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
