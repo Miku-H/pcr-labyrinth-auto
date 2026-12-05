@@ -1,11 +1,19 @@
-# 编译验证（2026-12-04 用户：「编译在 git 是否可以完成」→ 路线 A）
+# 编译验证（2026-12-05 起改为 **release 包**）
 #
-# 干什么：push 到 master 时在 GitHub 的机器上跑 **单测 + 打 debug 包**，产物挂到
+# 干什么：push 到 master 时在 GitHub 的机器上跑 **单测 + 打 release 包**，产物挂到
 # Actions 页面的 artifact 里，可以下载后直接装 MuMu。本地不需要装 JDK/SDK。
 #
-# 为什么不用签名：debug 包用 runner 自带的 debug keystore；`keystore.properties` /
-# `gitee.properties` 都不在库里（已 gitignore），app/build.gradle.kts 读不到时只是
-# 跳过发布签名与反馈令牌，不影响 assembleDebug 和单测 ⇒ **这里不需要任何 Secrets**。
+# ★为什么从 debug 换成 release（2026-12-05 定案）：
+#   模拟器（pangu / Android 12 / SDK 32）的 ART 校验器会拒收我们 debug 包里的 `MazeLoop`
+#   （`VerifyError: runBody ... register v279 has type HashSet but expected Boolean`），
+#   0.3 秒内整个类作废、点一键就"运行异常"。对照实验：**0.7.29 原始代码 + 同一条 CI 一样崩**，
+#   而上游那个能跑的正常包是 **R8 优化过的 release**（单 dex 3.6MB / 整包 9.4MB）。
+#   ⇒ R8 会把巨型 suspend 状态机拆开/重排，绕过校验器上限。
+#
+# ★签名固定（`android/ci-release.keystore`，密码在下面的 step 里）：
+#   runner 自带的 debug keystore 每次都是新生成的 ⇒ 每个包签名都不同 ⇒ 必须卸载重装、
+#   SharedPreferences 全清（Boss 名单/开局角色/运行次数都要重配）。固定一把之后可以覆盖安装。
+#   ⚠这把 keystore 是**公开的测试密钥**，只用于自己装模拟器，不能当正式发布签名。
 #
 # 编译参数必须对得上本机（见 android/app/build.gradle.kts）：
 #   JDK 17（AGP 8.5.2 / kotlin jvmTarget=17）、compileSdk 35 → platforms;android-35、
@@ -14,7 +22,7 @@ name: android
 
 on:
   push:
-    branches: [ master ]
+    branches: [ master, diag ]
     paths:
       - "android/**"
       - ".github/workflows/android.yml"
@@ -56,9 +64,20 @@ jobs:
           restore-keys: |
             gradle-${{ runner.os }}-
 
+      # 写签名配置：build.gradle.kts 只在有这个文件时才签 release（`storeFile` 相对 android/）
+      - name: 写签名配置（固定 CI 测试签名）
+        working-directory: android
+        run: |
+          cat > keystore.properties <<'EOF'
+          storeFile=ci-release.keystore
+          storePassword=android
+          keyAlias=ci
+          keyPassword=android
+          EOF
+          ls -l ci-release.keystore keystore.properties
+
       # gradlew 在库里没有执行位（100644），Linux 上必须先 chmod
-      # ★2026-12-04：全量 170 例现在是**门禁**（RoutePortTest / ShopProbeTest 两条历史红灯已修）。
-      #   失败用例会写进 job summary，不用翻日志找名字。
+      # ★2026-12-04：全量 190+ 例现在是**门禁**。失败用例会写进 job summary，不用翻日志找名字。
       - name: 单测（全量）
         working-directory: android
         run: |
@@ -93,18 +112,19 @@ jobs:
           PY
           exit $rc
 
-      - name: 打 debug 包
+      # ★release（R8）：见文件头「为什么从 debug 换成 release」
+      - name: 打 release 包
         working-directory: android
-        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
+        run: ./gradlew --no-daemon --stacktrace :app:assembleRelease
 
       # 失败也要把单测报告和日志捞出来，否则只能看到"红叉"
       - name: 上传产物（APK + 单测报告）
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: android-debug
+          name: android-release
           path: |
-            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk
             android/app/build/reports/tests/**
           if-no-files-found: warn
           retention-days: 14
