@@ -70,8 +70,13 @@ object MazeLoop {
     fun statusName(t: Int): String = STATUS_NAMES[t] ?: "?($t)"
 
     // ───────────────── ★凹分模式（2026-11-01 用户需求）─────────────────
-    // 检测点：站在 5 层商店（50701）、下一步要前往 5 层 Boss（50801）时查一次。
-    // 分数公式见 [RerollSettings.scoreBaseOf]（15200 + 100×角色 + 200×遗物，5 层结算页截图校准过）。
+    // **两个检查点，口径不同**（★2026-12-05 用户："检测点不是移动，是复制一个到 3 层"）：
+    //   · 3 层商店后（30701 → 30801）：**新增**，用 `S = 角色 + 2×遗物` 比 S 阈值。
+    //   · 5 层商店后（50701 → 50801）：**原样保留**，仍用基础分 `15200 + 100×角色 + 200×遗物` 比基础分阈值。
+    // 为什么 3 层也能判：S 只随「角色加入」「迷宫遗物」增加，能改这两样的只有 3/5 层商店
+    //   ⇒ **S 只增不减**，3 层够分则 5 层必然更够 —— 早撤能省掉后面两层半的路；5 层那道留作兜底。
+    private const val NODE_SHOP_3F = 30701
+    private const val NODE_BOSS_3F = 30801
     private const val NODE_SHOP_5F = 50701
     private const val NODE_BOSS_5F = 50801
 
@@ -375,7 +380,9 @@ object MazeLoop {
         nodeFailed.clear()
         manualTeamNodes.clear()
         stopReason = null                    // ★本局停手原因从头记（悬浮窗提示用）
-        scoreChaseChecked = false            // ★凹分检测：每局重置（新局重新查一次）
+        scoreChaseChecked3F = false          // ★凹分检测：3 层检查点每局重置
+        scoreChaseChecked5F = false          // ★凹分检测：5 层检查点每局重置
+        chaseS = null                         // ★凹分 S：每局重算（3 层商店那次读到的才是本局的）
         pendingEventRetreat = null            // ★条件 2：上局命中的断言不能带到本局
         saidLogicMode2 = false
         eventRuleTracker = EventRetreatRule.Tracker()   // ★条件 2：断言进度每局从头算
@@ -1361,6 +1368,15 @@ object MazeLoop {
                     }
                     // ★回到地图 ⇒ 结算上一个事件的效果差（只在确实不在战斗时；见 [settleEventDiff]）
                     if (evSnapId != null && !st.optBoolean("inBattle", false)) settleEventDiff(null, "回地图")
+                    // ★凹分检测（★2026-12-05 用户："3 和 5 商店后都有一个，5 层公式不要动"）。
+                    //   站在 3/5 层商店节点（30701 / 50701）、`next` 里已能去同层 Boss（30801 / 50801）
+                    //   ⇒ 商店买完了，算一次。3 层用 S 口径，5 层用原基础分口径（各自只查一次）。
+                    //   **必须放在 fire 之前**：3 层算出的 S 写进 [chaseS]，逻辑规则的「当前S」当轮就成立，
+                    //   否则规则要等到打完 Boss 回地图才看得到值（那时已经晚了）。
+                    val bkNow = (st.opt("blockId") as? Number)?.toInt() ?: -1
+                    val nextNow = intListOf(st, "next")
+                    if (bkNow == NODE_SHOP_3F && NODE_BOSS_3F in nextNow && scoreChaseCheck(input, 3)) return
+                    if (bkNow == NODE_SHOP_5F && NODE_BOSS_5F in nextNow && scoreChaseCheck(input, 5)) return
                     // ★逻辑模式（2026-11-18）：节点结束时统一 fire 一次（在此之后才考虑撤退/移动）
                     logicRuleFire(st)
                     // ★凹分「停止运行」：命中即不再操作（不撤退、不移动），立刻退出迷宫流程
@@ -2084,8 +2100,20 @@ object MazeLoop {
     @Volatile
     var runEndRequested = false
 
-    /** ★凹分模式：本局是否已经查过一次（每局只查一次，避免重复读数量/重复撤退） */
-    private var scoreChaseChecked = false
+    /** ★凹分模式：本局 3 层检查点是否已经查过（每层只查一次，避免重复读数量/重复撤退） */
+    private var scoreChaseChecked3F = false
+
+    /** ★凹分模式：本局 5 层检查点是否已经查过（原口径，与 [scoreChaseChecked3F] 各自独立） */
+    private var scoreChaseChecked5F = false
+
+    /**
+     * ★本局最近一次算出来的 **S = 角色 + 2×遗物**（2026-12-05）。
+     *
+     * 只在 3 层商店后算一次（[scoreChaseCheck]），此后整局都复用 —— 逻辑规则里的「当前S」
+     * 读的就是这里，所以规则与条件 1 一定是同一个数，不会两处各读一次各算一个值。
+     * `null` = 本局还没到 3 层商店 ⇒ 带 S 的规则不成立（不猜）。
+     */
+    private var chaseS: Int? = null
 
     /**
      * ★凹分模式·条件 2：**已经命中断言、等回到地图再撤**（2026-11-03 用户需求）。
@@ -3475,7 +3503,7 @@ object MazeLoop {
      */
     private fun logicFireCore(area: Int, nodeKey: String, exEnemy: Int): List<LogicRule.Fired> {
         logicFiredNode = nodeKey
-        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy))
+        val fired = logicEngine.fire(LogicRule.Ctx(area, nodeEventFacts, exEnemy, s = chaseS))
         nodeEventFacts.clear()
         if (logicEnterId > 0L && appCtx != null) {
             LogicTokenStore.save(appCtx!!, logicEnterId, logicEngine.tokens, logicFiredNode ?: "")
@@ -5456,28 +5484,30 @@ object MazeLoop {
     }
 
     /**
-     * ★凹分检测（2026-11-01 用户需求）：5 层商店购物完、准备前往 5 层 Boss 时查一次分数，不够就撤退。
+     * ★凹分检测 —— **两个检查点、两套口径**（★2026-12-05 用户："3 和 5 商店后都有一个，5 层的公式不要动"）。
      *
-     * 为什么这时能算：5 层结算里固定的部分是 15200（踏破 5600 + 普通 600 + 极难 6000 + 首领 3000），
-     * 之后只随「角色加入分 100/个」「迷宫遗物分 200/个」变化；商店是最后能改变这两样的地方，
-     * 过了它分数就定了（用户核对过 51 角色 + 25 遗物 = 25300 基础分）。
+     * · `area = 3`（30701 → 30801）：**新增**。`S = 角色数 + 2×遗物数`，比 [RerollSettings.loadScoreChaseS]。
+     * · `area = 5`（50701 → 50801）：**原逻辑一字未改**。基础分 `15200 + 100×角色 + 200×遗物`，
+     *   比 [RerollSettings.loadScoreChaseBase]（基础分口径，两边同量纲，不乘难度倍率）。
      *
-     * 撤退动作统一交给 [MazeRetreat]（接口刷交给服务层、局内刷就地撤、撤不干净就重启游戏清现场），
-     * 这里只负责"算分 + 决定要不要撤"，不关心怎么撤 —— 以后加新的凹分条件也照这个写法。
+     * 3 层为什么能定：S 只随「角色加入」「迷宫遗物」增加，能改这两样的只有 3/5 层商店 ⇒ S 只增不减，
+     *   3 层够则 5 层必然更够；早撤省掉两层半的路。5 层那道继续留着兜底，老用户的数字不用改。
      *
-     * 收尾语义：置 [retreatRequested] ⇒ 本局判失败/作废（不算完成、不消耗计划次数），
-     * 服务层接着开下一轮「刷开局 → 跑迷宫」。
-     *
-     * @return true = 已触发撤退，调用方别再往 Boss 节点点
+     * @param area 3 = 3 层商店后（S 口径）；5 = 5 层商店后（基础分口径）
+     * @return true = 已触发撤退，调用方别再往下走
      */
-    private suspend fun scoreChaseCheck(input: InputBackend): Boolean {
-        if (scoreChaseChecked) return false
+    private suspend fun scoreChaseCheck(input: InputBackend, area: Int): Boolean {
+        if (area == 3) {
+            if (scoreChaseChecked3F) return false
+        } else {
+            if (scoreChaseChecked5F) return false
+        }
         val ctx = appCtx ?: return false
         // ★开关判断放在置位之前：凹分关着时**连"本局查过了"的痕迹都不留**，
         //   整条链路一点状态都不改（用户 2026-11-02："可以确定关闭时所有规则都不生效吧"）
         if (!RerollSettings.loadScoreChaseOn(ctx)) return false
         if (!RerollSettings.loadScoreChaseRetreatOn(ctx)) return false
-        scoreChaseChecked = true
+        if (area == 3) scoreChaseChecked3F = true else scoreChaseChecked5F = true
 
         val units = AgentApi.labUnits()
         val ownRelics = AgentApi.labOwnRelics()
@@ -5485,23 +5515,48 @@ object MazeLoop {
         val relicCount = ownRelics?.optJSONArray("relics")?.length() ?: -1
         if (unitCount < 0 || relicCount < 0) {
             // 读不到就不拦（宁可打完，也别因为一次读失败白扔一局）
-            AppState.addLog("[!] 凹分检测：读不到数量（角色=$unitCount 遗物=$relicCount）→ 本次不拦，继续打 Boss")
+            AppState.addLog(
+                "[!] 凹分检测（${area}层商店后）：读不到数量（角色=$unitCount 遗物=$relicCount）→ 本次不拦，继续走",
+            )
             return false
         }
-        val base = RerollSettings.scoreBaseOf(unitCount, relicCount)
-        val line = RerollSettings.loadScoreChaseBase(ctx)
-        AppState.addLog(
-            "凹分检测：角色 $unitCount×${RerollSettings.SCORE_PER_UNIT}" +
-                " + 遗物 $relicCount×${RerollSettings.SCORE_PER_RELIC}" +
-                " + 固定 ${RerollSettings.LAB_FIXED_BASE_SCORE} = 基础分 $base（阈值 $line）",
-        )
-        if (base >= line) {
-            AppState.addLog("凹分检测：$base ≥ $line → 分数够，继续打 5 层 Boss")
-            return false
+        val s = unitCount + 2 * relicCount
+        // 先落缓存：逻辑规则里的「当前S」当轮就能用，两处一定是同一个数
+        chaseS = s
+
+        if (area == 3) {
+            val line = RerollSettings.loadScoreChaseS(ctx)
+            val base = RerollSettings.scoreBaseOf(unitCount, relicCount)
+            AppState.addLog(
+                "凹分检测（3层商店后）：角色 $unitCount + 2×遗物 $relicCount = S $s（阈值 $line）｜" +
+                    "基础分 $base",
+            )
+            if (s >= line) {
+                AppState.addLog("凹分检测：S $s ≥ $line → 分数够，继续往下打")
+                return false
+            }
+            AppState.addLog("凹分检测：S $s < $line → 分数不够（3 层提前撤）")
+            MazeRetreat.request(
+                input, ctx, MazeRetreat.Reason.SCORE_LOW,
+                "S $s < 阈值 $line（角色 $unitCount + 2×遗物 $relicCount）",
+            )
+            return true
         }
 
-        AppState.addLog("凹分检测：$base < $line → 分数不够")
-        MazeRetreat.request(input, ctx, MazeRetreat.Reason.SCORE_LOW, "基础分 $base < 阈值 $line")
+        // ── 5 层：原口径，公式不动 ──
+        val base = RerollSettings.scoreBaseOf(unitCount, relicCount)
+        val line5 = RerollSettings.loadScoreChaseBase(ctx)
+        AppState.addLog(
+            "凹分检测（5层商店后）：角色 $unitCount×${RerollSettings.SCORE_PER_UNIT}" +
+                " + 遗物 $relicCount×${RerollSettings.SCORE_PER_RELIC}" +
+                " + 固定 ${RerollSettings.LAB_FIXED_BASE_SCORE} = 基础分 $base（阈值 $line5）",
+        )
+        if (base >= line5) {
+            AppState.addLog("凹分检测：$base ≥ $line5 → 分数够，继续打 5 层 Boss")
+            return false
+        }
+        AppState.addLog("凹分检测：$base < $line5 → 分数不够")
+        MazeRetreat.request(input, ctx, MazeRetreat.Reason.SCORE_LOW, "基础分 $base < 阈值 $line5")
         return true
     }
 
@@ -5581,9 +5636,8 @@ object MazeLoop {
             val i = rp.indexOf(cur)
             if (i + 1 < rp.size) {
                 val want = rp[i + 1]
-                // ★凹分检测（2026-11-01）：站在 5 层商店、下一步就要去 5 层 Boss ——
-                //   此时角色数/遗物数已定，分数能提前算；不够就撤退，别往 50801 点下去。
-                if (cur == NODE_SHOP_5F && want == NODE_BOSS_5F && scoreChaseCheck(input)) return true
+                // ★凹分检测已挪到「回地图、跑逻辑规则之前」（见 runBody）：那时还没动身去 Boss，
+                //   而且逻辑规则的「当前S」能当场用上 S 的值。这里不再判。
                 // ★优先有坐标的（可拖进视野），没有也接受——直调不需要坐标
                 t = nodes.firstOrNull {
                     (it.opt("blockId") as? Number)?.toInt() == want &&

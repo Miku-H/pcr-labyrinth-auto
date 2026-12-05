@@ -138,6 +138,15 @@ object LogicRule {
 
         /** **积分 P（上限口径）**：用乐观 Δ 算出来的 P。`> 0` ⇒ 期望和乐观都不够（必死）。 */
         data object PointsBest : Variable()
+
+        /**
+         * **当前 S**（2026-12-05 用户：凹分口径简化为 `S = 角色 + 2×遗物`）。
+         *
+         * 数值来自 [Ctx.s]：**3 层商店购物完、下一步就是 3 层 Boss** 那一刻读到的数量，
+         * 和凹分条件 1 用的是同一个数（同一轮、同一处算出来，不会两处口径打架）。
+         * 其余时刻没有重新读局面 ⇒ 仍是上一次的值；一局从没算过就是 null ⇒ 原子不成立。
+         */
+        data object S : Variable()
     }
 
     /** 条件原子 */
@@ -212,6 +221,8 @@ object LogicRule {
         val events: List<EventFact>,
         val exEnemy: Int = 0,
         val judge: ScorePoint.Judge? = null,
+        /** 当前 S（角色 + 2×遗物）；`null` = 本局还没算过 ⇒ 带 S 的原子不成立 */
+        val s: Int? = null,
     )
 
     /** fire 的结果：命中第几条规则 + 动作 + 给日志的一句话 */
@@ -293,6 +304,7 @@ object LogicRule {
                     // ★局面没读到 ⇒ 返回 null ⇒ 原子不成立（不猜、不乱撤）
                     Variable.Points -> ctx.judge?.pExp
                     Variable.PointsBest -> ctx.judge?.pBest
+                    Variable.S -> ctx.s
                 }
                 v != null && atom.op.test(v, atom.n)
             }
@@ -331,6 +343,7 @@ object LogicRule {
         Variable.Area -> "当前层数"
         Variable.Points -> "积分P"
         Variable.PointsBest -> "积分P(上限)"
+        Variable.S -> "当前S"
     }
 
     fun atomText(a: Atom): String = when (a) {
@@ -407,6 +420,7 @@ object LogicRule {
                 Variable.Area -> "a"
                 Variable.Points -> "p"
                 Variable.PointsBest -> "pb"
+                Variable.S -> "s"
             })
             .put("o", a.op.key)
             .put("n", a.n)
@@ -431,6 +445,7 @@ object LogicRule {
                     "a" -> Variable.Area
                     "p" -> Variable.Points
                     "pb" -> Variable.PointsBest
+                    "s" -> Variable.S
                     else -> {
                         val i = s.removePrefix("t").toIntOrNull() ?: return null
                         if (i !in 0 until LogicRule.TOKEN_COUNT) return null

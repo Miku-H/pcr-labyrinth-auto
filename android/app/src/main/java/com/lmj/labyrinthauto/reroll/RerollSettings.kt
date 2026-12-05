@@ -384,6 +384,32 @@ object RerollSettings {
             .apply()
     }
 
+    // ── ★凹分阈值·S 口径（2026-12-05 用户："公式变成 S = 角色 + 2×遗物"）──────────
+    //   为什么换口径：基础分 23000~27000 这串数在游戏里看不到，用户没法核对；而 S 就是
+    //   「角色数 + 2×遗物数」，打的时候自己数一下就知道。两者是同一个量的两种写法：
+    //       基础分 = 15200 + 100×S
+    //   阈值默认 108 = 难度 5 的 52,000 档（103/108/113 ↔ 51k/52k/53k）。
+
+    /** S 阈值下限/上限/默认（60~160 覆盖 30k~36k 基础分，够用且滑块一格=1 好调） */
+    const val SCORE_CHASE_S_MIN = 60
+    const val SCORE_CHASE_S_MAX = 160
+    const val SCORE_CHASE_S_DEFAULT = 108
+
+    fun loadScoreChaseS(context: Context): Int =
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .getInt("scoreChaseS", SCORE_CHASE_S_DEFAULT)
+            .coerceIn(SCORE_CHASE_S_MIN, SCORE_CHASE_S_MAX)
+
+    fun saveScoreChaseS(context: Context, s: Int) {
+        context.getSharedPreferences(PREF, Context.MODE_PRIVATE)
+            .edit()
+            .putInt("scoreChaseS", s.coerceIn(SCORE_CHASE_S_MIN, SCORE_CHASE_S_MAX))
+            .apply()
+    }
+
+    /** S → 基础分（与 [scoreBaseOf] 同一口径，反解用：`S = (基础分 − 15200) / 100`） */
+    fun baseScoreOfS(s: Int): Int = LAB_FIXED_BASE_SCORE + SCORE_PER_UNIT * s
+
     // ── 积分自检（P 判定，2026-12-04 用户）────────────────────────────────────
     //   只存**面板上次的值**：目标分 + 区/角色/遗物（读不到游戏时还能接着看）。
     //   判定口径全在 [ScorePoint] 里，这里不存任何导数/结论，避免两处口径打架。

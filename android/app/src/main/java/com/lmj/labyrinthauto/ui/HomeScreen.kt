@@ -1169,14 +1169,19 @@ private fun StrategyTab() {
  *  · 难度是下拉框 1~5、初值 5；阈值是滑块，区间是**基础值** 23000~27000、100 一档、初值 25000，
  *    界面上显示的是「基础值 × 难度倍率」（难度 1~5 → 1.0/1.2/1.4/1.7/2.0）。
  *
- * 检测点只有一个：5 层 Boss 前的商店（节点 50701）购物之后 —— 5 层 Boss 的分数是固定的，
- * 过了那里分数基本不会再变，没必要等打完再判断。
+ * **两个检测点**（★2026-12-05 用户："3 和 5 商店后都有一个，5 层的公式不要动"）：
+ *  · 3 层商店（30701）购物完、下一步能去 3 层 Boss：**新增**，判 `S = 角色 + 2×遗物`；
+ *    S 只增不减 ⇒ 这里够分，5 层必然更够 —— 早撤能省掉两层半的路。
+ *  · 5 层商店（50701）购物完、下一步能去 5 层 Boss：**原口径保留**，判基础分
+ *    `15200 + 100×角色 + 200×遗物`（过 5 层分数就定了，没必要等打完再判断）。
  */
 @Composable
 private fun ScoreChaseCard(context: Context) {
     var on by remember { mutableStateOf(RerollSettings.loadScoreChaseOn(context)) }
     var retreatOn by remember { mutableStateOf(RerollSettings.loadScoreChaseRetreatOn(context)) }
     var base by remember { mutableIntStateOf(RerollSettings.loadScoreChaseBase(context)) }
+    // ★2026-12-05：3 层提前判用 S 口径（S = 角色 + 2×遗物），与 5 层的基础分阈值各自独立
+    var sVal by remember { mutableIntStateOf(RerollSettings.loadScoreChaseS(context)) }
     // ★难度不在这里另设：直接用「刷开局」页选的那个难度（2026-11-01 用户）。
     //   实际运行时也是「基础值 × 该难度倍率」，两处各存一份只会打架。
     val diff = remember { RerollSettings.loadConfig(context).difficulty.coerceIn(1, 5) }
@@ -1253,6 +1258,42 @@ private fun ScoreChaseCard(context: Context) {
                             RerollSettings.SCORE_BASE_MAX.toFloat(),
                         steps = (RerollSettings.SCORE_BASE_MAX - RerollSettings.SCORE_BASE_MIN) /
                             RerollSettings.SCORE_BASE_STEP - 1,
+                    )
+                    // ── ★3 层提前判（2026-12-05 用户：S 口径，可在凹分模块里手输）──
+                    HorizontalDivider(Modifier.padding(vertical = 2.dp))
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text("3 层商店后提前判（S）", style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                "S = 角色数 + 2×遗物数。S < $sVal 就撤退重开（省掉后两层半的路）",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            "S $sVal",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    Slider(
+                        value = sVal.toFloat(),
+                        onValueChange = {
+                            sVal = it.roundToInt().coerceIn(
+                                RerollSettings.SCORE_CHASE_S_MIN,
+                                RerollSettings.SCORE_CHASE_S_MAX,
+                            )
+                        },
+                        onValueChangeFinished = { RerollSettings.saveScoreChaseS(context, sVal) },
+                        valueRange = RerollSettings.SCORE_CHASE_S_MIN.toFloat()..
+                            RerollSettings.SCORE_CHASE_S_MAX.toFloat(),
+                        steps = RerollSettings.SCORE_CHASE_S_MAX - RerollSettings.SCORE_CHASE_S_MIN - 1,
+                    )
+                    Text(
+                        "参考：S $sVal ≈ 基础分 ${RerollSettings.baseScoreOfS(sVal)}" +
+                            " → 难度 $diff 结算 ${fmtScore(RerollSettings.scoreThreshold(diff, RerollSettings.baseScoreOfS(sVal)))}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
                 HorizontalDivider(Modifier.padding(vertical = 2.dp))
@@ -1570,7 +1611,9 @@ private fun LogicRuleEditor(
             "规则按顺序执行：修改标记后后面的规则立刻看到新值；遇到「撤退」或「停止运行」即停止。" +
                 "每个节点只判定一次：EX 战斗在预览页判（含事件里的 EX），其余在回地图时判。" +
                 "\n「积分P」= 目标分 − 预期终局分（口径见上面的积分自检卡）：P ≤ 0 就够；" +
-                "「期望」用平均供给，「上限」用乐观供给——上限也 > 0 就真的没救了。",
+                "「期望」用平均供给，「上限」用乐观供给——上限也 > 0 就真的没救了。" +
+                "\n「当前S」= 角色数 + 2×遗物数（3 层商店买完那一刻读到的，和凹分条件 1 同一个数）：" +
+                "阈值自己填，例如「当前S < 108 → 撤退」。",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -1732,7 +1775,7 @@ private fun LogicRuleRow(
 private enum class LogicActKind { RETREAT, RUN_END, TOK }
 
 /** 条件原子第一层的类型下拉 */
-private enum class LogicAtomKind { EVENT, AREA, TOK, POINTS, EX }
+private enum class LogicAtomKind { EVENT, AREA, TOK, POINTS, SVAR, EX }
 
 /** 一个条件原子：类型下拉（遇到事件 / 当前层数 / 标记 / 遇到EX敌人）+ 对应控件 */
 @Composable
@@ -1744,6 +1787,8 @@ private fun LogicAtomRow(
     onEdit: (LogicRule.Atom) -> Unit,
 ) {
     Row(verticalAlignment = Alignment.CenterVertically) {
+        // ★CompositionLocal 只能在 @Composable 体内读，而 onPick 是普通 lambda ⇒ 先取值再捕获
+        val ctx = LocalContext.current
         if (label.isNotEmpty()) {
             Text(label, style = MaterialTheme.typography.labelSmall, modifier = Modifier.width(38.dp))
         }
@@ -1752,6 +1797,7 @@ private fun LogicAtomRow(
             is LogicRule.Atom.CompareAtom -> when (atom.v) {
                 is LogicRule.Variable.Tok -> LogicAtomKind.TOK
                 is LogicRule.Variable.Points, is LogicRule.Variable.PointsBest -> LogicAtomKind.POINTS
+                is LogicRule.Variable.S -> LogicAtomKind.SVAR
                 else -> LogicAtomKind.AREA
             }
             is LogicRule.Atom.ExEnemyAtom -> LogicAtomKind.EX
@@ -1765,6 +1811,7 @@ private fun LogicAtomRow(
                     LogicAtomKind.AREA -> "当前层数"
                     LogicAtomKind.TOK -> "标记"
                     LogicAtomKind.POINTS -> "积分P"
+                    LogicAtomKind.SVAR -> "当前S"
                     LogicAtomKind.EX -> "遇到EX敌人"
                 }
             },
@@ -1784,6 +1831,14 @@ private fun LogicAtomRow(
                     // ★Step4：默认写成「P > 0」—— 最常用的一句（期望不够就撤）
                     LogicAtomKind.POINTS -> onEdit(
                         LogicRule.Atom.CompareAtom(LogicRule.Variable.Points, cmp?.op ?: LogicRule.Op.GT, cmp?.n ?: 0),
+                    )
+                    // ★2026-12-05：S 口径最常用的是「S < 阈值 → 撤退」，阈值默认跟凹分条件 1 的 S 保持一致
+                    LogicAtomKind.SVAR -> onEdit(
+                        LogicRule.Atom.CompareAtom(
+                            LogicRule.Variable.S,
+                            cmp?.op ?: LogicRule.Op.LT,
+                            cmp?.n ?: RerollSettings.loadScoreChaseS(ctx),
+                        ),
                     )
                     LogicAtomKind.EX -> onEdit(
                         LogicRule.Atom.ExEnemyAtom(exGroups.firstOrNull()?.ids ?: emptyList()),
